@@ -49,7 +49,21 @@ function join(dir: string, rel: string) {
   return "/" + out.join("/");
 }
 
-function plugin(files: Files): esbuild.Plugin {
+/** Where imports outside the project go. */
+export type ImportOptions = {
+  /**
+   * Bare imports ("lit", "lit/decorators.js"): "esm.sh" (default) fetches
+   * and bundles them from esm.sh at the version range in package.json;
+   * "external" leaves them as they are (an import map or the browser
+   * resolves them); a function returns a URL to fetch and bundle, or false
+   * to leave that import as it is.
+   */
+  bareImports?: "esm.sh" | "external" | ((spec: string, versionRange: string | undefined) => string | false);
+  /** URL imports ("https://cdn…/lit.js"): "bundle" (default) fetches and inlines them; "external" leaves them. */
+  urlImports?: "bundle" | "external";
+};
+
+function plugin(files: Files, opts: ImportOptions = {}): esbuild.Plugin {
   let pkg: { dependencies?: Record<string, string>; devDependencies?: Record<string, string> } = {};
   try {
     pkg = JSON.parse(String(files["/package.json"] ?? "{}"));
@@ -61,6 +75,14 @@ function plugin(files: Files): esbuild.Plugin {
     const v = deps[name] ? "@" + deps[name] : "";
     return `https://esm.sh/${name}${v}${sub}?target=es2022`;
   };
+  const bare = (spec: string): string | false => {
+    const b = opts.bareImports ?? "esm.sh";
+    if (b === "external") return false;
+    if (b === "esm.sh") return esmUrl(spec);
+    const name = /^(@[^/]+\/[^/]+|[^/]+)/.exec(spec)![1];
+    return b(spec, deps[name]);
+  };
+  const urlExternal = opts.urlImports === "external";
   return {
     name: "project-fs+esm.sh",
     setup(b) {
@@ -69,7 +91,7 @@ function plugin(files: Files): esbuild.Plugin {
         path: new URL(a.path, a.importer).href,
         namespace: "http",
       }));
-      b.onResolve({ filter: /^https?:\/\// }, (a) => ({ path: a.path, namespace: "http" }));
+      b.onResolve({ filter: /^https?:\/\// }, (a) => (urlExternal ? { path: a.path, external: true } : { path: a.path, namespace: "http" }));
       // Project files.
       b.onResolve({ filter: /^\.{0,2}\// }, (a) => {
         const [spec, query = ""] = a.path.split("?");
@@ -84,7 +106,10 @@ function plugin(files: Files): esbuild.Plugin {
         return { errors: [{ text: `not found in project: ${base}` }] };
       });
       // Bare imports: esm.sh.
-      b.onResolve({ filter: /^[^./]/ }, (a) => ({ path: esmUrl(a.path), namespace: "http" }));
+      b.onResolve({ filter: /^[^./]/ }, (a) => {
+        const url = bare(a.path);
+        return url === false ? { path: a.path, external: true } : { path: url, namespace: "http" };
+      });
 
       b.onLoad({ filter: /.*/, namespace: "proj" }, (a) => {
         const ext = a.path.split(".").pop()!.toLowerCase();
@@ -180,10 +205,21 @@ function pickTsconfig(files: Files, warn: (m: string) => void): esbuild.Tsconfig
   return resolveTsconfig(files, warn) as esbuild.TsconfigRaw | undefined;
 }
 
+export type BundleOptions = ImportOptions & {
+  minify?: boolean;
+  /** Default "inline". */
+  sourcemap?: boolean | "inline" | "external";
+  /** esbuild target, default "es2022". */
+  target?: string;
+  /** Output directory in the returned paths, default "/dist". */
+  outdir?: string;
+};
+
 export async function bundleProject(
   build: typeof esbuild,
   files: Files,
   entry: string,
+  opts: BundleOptions = {},
 ): Promise<Omit<BundleResult, "id">> {
   const t0 = performance.now();
   const warnings: string[] = [];
@@ -198,19 +234,21 @@ export async function bundleProject(
       entryPoints: [ENTRY],
       bundle: true,
       format: "esm",
-      target: "es2022",
+      target: opts.target ?? "es2022",
       write: false,
-      outdir: "/dist",
+      outdir: opts.outdir ?? "/dist",
+      minify: opts.minify,
       entryNames: "main",
       assetNames: "assets/[name]-[hash]",
-      sourcemap: "inline",
+      sourcemap: opts.sourcemap ?? "inline",
       tsconfigRaw,
-      plugins: [plugin(files)],
+      plugins: [plugin(files, opts)],
       logLevel: "silent",
     });
     const outputs: Record<string, string | Uint8Array> = {};
     for (const f of r.outputFiles) outputs[f.path] = /\.(js|css|map)$/.test(f.path) ? f.text : f.contents;
-    if (html) outputs["/dist/index.html"] = rewriteHtml(html, entry, "/dist/main.css" in outputs, files);
+    const out = opts.outdir ?? "/dist";
+    if (html) outputs[`${out}/index.html`] = rewriteHtml(html, entry, `${out}/main.css` in outputs, files);
     const messages = [...warnings, ...(await build.formatMessages(r.warnings, { kind: "warning" })).map(String)];
     return { ok: true, ms: performance.now() - t0, outputs, messages };
   } catch (err) {

@@ -49,6 +49,29 @@ The IDE follows the OS light or dark setting (editor: One Dark or the default li
 
 Both build paths write to the same `dist/`, so the preview shows whichever build ran last. `node_modules/` stays in the guest. It is never copied back into the project.
 
+## The library: unplayground.js for a CDN
+
+`npm run build:lib` builds `dist-lib/`: one ES module and its assets (36 MB, mostly the unkernel and esbuild wasm files). Upload the whole folder to a CDN such as Cloudflare Pages; `_headers` sets CORS. Another web app can then build its sources in the browser, with no Node or npm on anyone's machine:
+
+```js
+const { transform, bundle, createLinux } = await import("https://YOUR-CDN/unplayground/0.1.0/unplayground.js");
+```
+
+- `transform(code, opts)`: one file (TS, JSX) to JS. Imports are kept, so CDN imports keep working.
+- `bundle({ files })`: a file map to a `dist/` file map, using the IDE's fast bundler.
+- `createLinux({ files, wisp, persist })`: a virtual Node environment (real `node`, `npm install`, `vite build`).
+
+[`lib/README.md`](lib/README.md) is the reference, written so that an LLM can implement against it. [`lib/SKILL.md`](lib/SKILL.md) is the decision guide. Both are shipped in `dist-lib/`. `lib/example.html` is a demo page.
+
+Test it from another origin, as a CDN would serve it:
+
+```sh
+npm run build:lib
+node spike/static-cdn.ts dist-lib 5280    # the "CDN"
+node spike/lib-test.ts [--linux]          # a page on another origin imports it (needs a page server on 5281)
+node spike/lib-persist.ts                 # persist: true across three visits
+```
+
 ## Files
 
 - **Right-click menus**, in the style of htmlpaint:

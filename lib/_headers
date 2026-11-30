@@ -1,0 +1,8 @@
+# Cloudflare Pages: let other origins load the module and its assets.
+/*
+  Access-Control-Allow-Origin: *
+  Cross-Origin-Resource-Policy: cross-origin
+/*.wasm
+  Content-Type: application/wasm
+/distros/*
+  Accept-Ranges: bytes

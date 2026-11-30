@@ -1,7 +1,7 @@
 {
   "name": "unkernel-ide",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -10,7 +10,8 @@
     "fetch-distro": "node scripts/fetch-distro.ts",
     "predev": "node scripts/fetch-distro.ts",
     "spike": "node spike/node.mjs",
-    "wisp": "node services/wisp/server.ts"
+    "wisp": "node services/wisp/server.ts",
+    "build:lib": "node scripts/fetch-distro.ts && vite build --config vite.lib.config.ts"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.2",

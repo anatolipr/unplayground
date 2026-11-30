@@ -1,27 +1,9 @@
 // The real Linux path: unkernel (Alpine, aarch64 user space) with the
 // project mounted at /work as a MemoryFs, kept in sync with the ProjectFs.
 import { checkSupport, createKernel, MemoryFs, type KernelHandle, type MemoryFsChange, type Pty } from "unkernel/web";
+import { ENABLE_COMMUNITY, INSTALL_NODE_WRAPPER, NODE_WRAPPER } from "./guest-scripts";
 import type { ProjectFs } from "./project-fs";
 
-/**
- * /usr/local/bin/{node,npm,npx}: Node and npm from Alpine (apk), installed on
- * first use. Without these, a shell finds unkernel's kw shim
- * (/usr/lib/kw/bin, last on PATH), which downloads Node from
- * unofficial-builds.nodejs.org, a host the IDE's proxy does not allow.
- */
-const NODE_WRAPPER = `#!/bin/sh
-# unkernel IDE: node, npm and npx come from Alpine's packages.
-name=\$(basename "\$0")
-if [ ! -x "/usr/bin/\$name" ]; then
-  echo "[\$name] first use: installing nodejs and npm with apk (about 10 s)..." >&2
-  grep -q community /etc/apk/repositories || sed 's#/main\$#/community#' /etc/apk/repositories | head -1 | sudo tee -a /etc/apk/repositories >/dev/null
-  if ! sudo apk add --no-progress -q nodejs npm >&2; then
-    echo "[\$name] apk add failed: the VM has no network. Turn it on with the Network button in the IDE toolbar." >&2
-    exit 127
-  fi
-fi
-exec "/usr/bin/\$name" "\$@"
-`;
 
 /** Guest paths that never go back into the project (too many files). */
 const NO_SYNC = /^\/(node_modules|\.npm|\.cache)(\/|$)/;
@@ -64,7 +46,7 @@ export class Linux {
     // exec() waits for kwtty and the /work mount: that is "booted" for us.
     await this.vm.exec("true");
     this.bootMs = performance.now() - t0;
-    await this.vm.exec("sh", ["-c", "cat > /usr/local/bin/node && chmod 755 /usr/local/bin/node && ln -sf node /usr/local/bin/npm && ln -sf node /usr/local/bin/npx"], {
+    await this.vm.exec("sh", ["-c", INSTALL_NODE_WRAPPER], {
       user: "root",
       input: NODE_WRAPPER,
     });
@@ -110,7 +92,7 @@ export class Linux {
     if (check.exitCode === 0) return 0;
     onOut("$ apk add nodejs npm\n");
     return this.run(
-      "grep -q community /etc/apk/repositories || sed 's#/main$#/community#' /etc/apk/repositories | head -1 >> /etc/apk/repositories; apk add --no-progress nodejs npm",
+      `${ENABLE_COMMUNITY}; apk add --no-progress nodejs npm`,
       onOut,
       { user: "root" },
     );

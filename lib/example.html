@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>unplayground example</title>
+    <style>
+      body { font: 14px system-ui, sans-serif; margin: 20px; display: grid; gap: 10px; max-width: 1000px; }
+      textarea, pre { width: 100%; min-height: 160px; font: 12px ui-monospace, Menlo, monospace; box-sizing: border-box; }
+      pre { background: #f4f4f6; padding: 8px; overflow: auto; white-space: pre-wrap; }
+      iframe { width: 100%; height: 160px; border: 1px solid #ccc; }
+    </style>
+  </head>
+  <body>
+    <h1>unplayground: transform, bundle, Linux</h1>
+    <textarea id="src">import { LitElement, html, css } from "lit";
+import { customElement, property } from "lit/decorators.js";
+
+@customElement("hello-card")
+export class HelloCard extends LitElement {
+  static styles = css`:host { display: block; padding: 12px; border: 1px solid #ccc; border-radius: 8px; }`;
+  @property() name = "world";
+  render() { return html`<b>Hello, ${this.name}!</b>`; }
+}</textarea>
+    <div>
+      <button id="t">transform()</button>
+      <button id="b">bundle() and preview</button>
+      <button id="l">createLinux(): npm install + build</button>
+      <input id="wisp" size="34" value="ws://localhost:8090/" title="Wisp proxy for createLinux()" />
+    </div>
+    <pre id="out">…</pre>
+    <iframe id="preview" title="preview"></iframe>
+    <script type="module">
+      import { bundle, createLinux, init, transform, VERSION } from "./unplayground.js";
+      const out = document.querySelector("#out");
+      const show = (t) => (out.textContent = t);
+      const tsconfig = { compilerOptions: { experimentalDecorators: true, useDefineForClassFields: false } };
+      const project = () => ({
+        "/index.html": '<!doctype html><script type="module" src="/src/main.ts"></script><hello-card name="bundle"></hello-card>',
+        "/package.json": JSON.stringify({ type: "module", scripts: { build: "vite build" }, dependencies: { lit: "^3.3.0" }, devDependencies: { vite: "^8.0.0" } }),
+        "/tsconfig.json": JSON.stringify(tsconfig),
+        "/vite.config.js": 'export default { base: "./" };',
+        "/src/main.ts": document.querySelector("#src").value,
+      });
+      show(`unplayground ${VERSION}: loading esbuild…`);
+      init().then(() => show(`unplayground ${VERSION}: ready`));
+
+      document.querySelector("#t").onclick = async () => {
+        const t0 = performance.now();
+        try {
+          const r = await transform(document.querySelector("#src").value, { path: "hello-card.ts", tsconfig });
+          show(`// transform: ${(performance.now() - t0).toFixed(0)} ms\n${r.code}`);
+        } catch (e) { show(String(e.message)); }
+      };
+      const preview = (outputs) => {
+        const html = outputs["/dist/index.html"];
+        const js = Object.entries(outputs).find(([p]) => p.endsWith(".js"))[1];
+        const url = URL.createObjectURL(new Blob([js], { type: "text/javascript" }));
+        document.querySelector("#preview").srcdoc = html.replace(/<script[^>]*src="[^"]+"[^>]*><\/script>/, `<script type="module" src="${url}"><\/script>`);
+      };
+      document.querySelector("#b").onclick = async () => {
+        const r = await bundle({ files: project(), sourcemap: false });
+        show(r.ok ? `bundle: ${r.ms.toFixed(0)} ms\n${Object.entries(r.outputs).map(([p, d]) => `${p}  ${d.length} bytes`).join("\n")}` : r.messages.join("\n"));
+        if (r.ok) preview(r.outputs);
+      };
+      document.querySelector("#l").onclick = async () => {
+        let log = "";
+        const append = (t) => show((log = (log + t).slice(-6000)));
+        const linux = await createLinux({ files: project(), wisp: document.querySelector("#wisp").value || undefined, onOutput: append });
+        append(`booted in ${linux.bootMs.toFixed(0)} ms\n$ npm install\n`);
+        const i = await linux.npmInstall();
+        if (i.exitCode !== 0) return append(`\nnpm install failed (${i.exitCode})`);
+        append("\n$ npm run build\n");
+        const b = await linux.npmRun("build");
+        const dist = linux.readFiles("/dist");
+        append(`\nexit ${b.exitCode}; dist: ${Object.keys(dist).join(", ")}`);
+        if (b.exitCode === 0) preview(dist);
+        await linux.close();
+      };
+    </script>
+  </body>
+</html>

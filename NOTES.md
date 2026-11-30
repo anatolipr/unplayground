@@ -128,6 +128,24 @@ Results of `spike/smoke.ts --linux` (load, bundle, preview, diagnostics, boot, s
 - The new MCP file tools (`search_files`, `edit_file`, `move_file`, `list_files`) were called from a real MCP client and worked. The edits were reverted afterwards.
 - Terminal `npm --version` before any install used to hit unkernel's kw shim (`npm: cannot reach https://unofficial-builds.nodejs.org/download`). The wrappers in `/usr/local/bin` now install with apk: 10 s with the network, and a clear message without it.
 
+## The library (dist-lib/unplayground.js)
+
+Tested from a page on another origin (`localhost:5281`), with the module served by a CORS static server on `localhost:5280`, in Chrome:
+
+| Check | Result |
+|---|---|
+| Import and `init()` (esbuild wasm) | 59 ms (local) |
+| `transform()` of a Lit TS element that imports Lit from jsDelivr | 148 ms (first call). The CDN imports are kept, the decorators are compiled, and the element runs on the page. |
+| `transform()` syntax error | It throws `✘ [ERROR] Unexpected "="`. |
+| `bundle()` with a linked CSS file, an SVG import and a JSONC tsconfig | 470 ms. It wrote `dist/main.js`, `main.css`, `index.html` and `assets/logo-HASH.svg`. |
+| `bundle()` with a missing import | `{ ok: false }` and `not found in project: /src/missing` |
+| `createLinux()`, cross-origin, so inline mode | Boot 264 ms. `node`: v24.22.3 arm64. `npm install` 66 s, `vite build` 11 s, and `dist/` came back. |
+| `persist: true`, three visits | `npm install` took 75 s, 41 s, then 22 s (with the stored lockfile). The whole run took 86 s, 53 s, then 35 s. |
+
+- unkernel is imported at run time from `./vendor/unkernel/web.mjs` (its `dist/`, copied unchanged), so its wasm files resolve next to it, and pages that never call `createLinux()` never download it.
+- esbuild runs in its own worker (`worker: true`), made from a Blob, so it works cross-origin.
+- The kernel runs in a worker only on a same-origin, cross-origin-isolated page. Elsewhere it runs inline.
+
 ## Still open
 
 - `extends` pointing to an npm package (for example `@tsconfig/strictest`) in the fast path: it is reported, not applied. The guest's `tsc` applies it.
