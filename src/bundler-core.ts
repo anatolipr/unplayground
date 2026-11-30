@@ -1,0 +1,195 @@
+// Fast path: esbuild bundles src/main.ts from the project files.
+// Bare imports ("lit", "lit/decorators.js") are fetched from esm.sh, at the
+// version range in package.json, and cached (memory and Cache Storage).
+// No Vite-only imports here, so `node spike/bundle-test.ts` can run it.
+import type * as esbuild from "esbuild-wasm";
+
+export type Files = Record<string, string | Uint8Array>;
+export type BundleRequest = { id: number; files: Files; entry: string };
+export type BundleResult = {
+  id: number;
+  ok: boolean;
+  ms: number;
+  outputs: Record<string, string | Uint8Array>;
+  messages: string[];
+};
+
+const memCache = new Map<string, string>();
+const EXTS = ["", ".ts", ".tsx", ".js", ".mjs", ".jsx", ".css", "/index.ts", "/index.js"];
+const CODE = new Set(["ts", "tsx", "mts", "js", "jsx", "mjs", "css", "json"]);
+// Imported assets are emitted to dist/assets/ and imported as their URL, as Vite does.
+const ASSET = /\.(png|jpe?g|gif|webp|avif|svg|ico|bmp|woff2?|ttf|otf|eot|mp3|mp4|webm|ogg|wav|wasm|pdf)$/i;
+
+async function fetchCached(url: string): Promise<string> {
+  const hit = memCache.get(url);
+  if (hit !== undefined) return hit;
+  const cache = globalThis.caches ? await caches.open("esm.sh-v1") : undefined;
+  let res = await cache?.match(url);
+  if (!res) {
+    res = await fetch(url);
+    if (!res.ok) throw new Error(`GET ${url}: ${res.status}`);
+    // Versioned esm.sh paths never change; ranges may, but this is a prototype.
+    await cache?.put(url, res.clone());
+  }
+  const text = await res.text();
+  memCache.set(url, text);
+  return text;
+}
+
+function dirname(p: string) {
+  return p.slice(0, p.lastIndexOf("/")) || "/";
+}
+function join(dir: string, rel: string) {
+  const parts = (dir + "/" + rel).split("/");
+  const out: string[] = [];
+  for (const s of parts) {
+    if (s === "..") out.pop();
+    else if (s && s !== ".") out.push(s);
+  }
+  return "/" + out.join("/");
+}
+
+function plugin(files: Files): esbuild.Plugin {
+  let pkg: { dependencies?: Record<string, string>; devDependencies?: Record<string, string> } = {};
+  try {
+    pkg = JSON.parse(String(files["/package.json"] ?? "{}"));
+  } catch {}
+  const deps: Record<string, string> = { ...pkg.devDependencies, ...pkg.dependencies };
+  const esmUrl = (spec: string) => {
+    const m = /^(@[^/]+\/[^/]+|[^/]+)(\/.*)?$/.exec(spec)!;
+    const [, name, sub = ""] = m;
+    const v = deps[name] ? "@" + deps[name] : "";
+    return `https://esm.sh/${name}${v}${sub}?target=es2022`;
+  };
+  return {
+    name: "project-fs+esm.sh",
+    setup(b) {
+      // Imports inside fetched modules: relative to their URL.
+      b.onResolve({ filter: /.*/, namespace: "http" }, (a) => ({
+        path: new URL(a.path, a.importer).href,
+        namespace: "http",
+      }));
+      b.onResolve({ filter: /^https?:\/\// }, (a) => ({ path: a.path, namespace: "http" }));
+      // Project files.
+      b.onResolve({ filter: /^\.{0,2}\// }, (a) => {
+        const [spec, query = ""] = a.path.split("?");
+        const base = spec.startsWith("/") ? spec : join(a.importer ? dirname(a.importer) : "/", spec);
+        const hit = (p: string) => ({ path: p, namespace: "proj", suffix: query ? "?" + query : undefined });
+        for (const e of EXTS) if (files[base + e] !== undefined) return hit(base + e);
+        // TS style: "./x.js" written for "./x.ts".
+        const ts = base.replace(/\.js$/, ".ts");
+        if (files[ts] !== undefined) return hit(ts);
+        // Vite's public/: "/vite.svg" is served as is from the output root.
+        if (spec.startsWith("/") && files["/public" + spec] !== undefined) return { path: "." + spec, external: true };
+        return { errors: [{ text: `not found in project: ${base}` }] };
+      });
+      // Bare imports: esm.sh.
+      b.onResolve({ filter: /^[^./]/ }, (a) => ({ path: esmUrl(a.path), namespace: "http" }));
+
+      b.onLoad({ filter: /.*/, namespace: "proj" }, (a) => {
+        const ext = a.path.split(".").pop()!.toLowerCase();
+        const q = a.suffix ?? "";
+        let loader: esbuild.Loader;
+        if (q.includes("raw")) loader = "text";
+        else if (q.includes("inline")) loader = "dataurl";
+        else if (q.includes("url") || ASSET.test(a.path)) loader = "file";
+        else if (CODE.has(ext)) loader = (ext === "mts" ? "ts" : ext === "mjs" ? "js" : ext) as esbuild.Loader;
+        else loader = "text";
+        return { contents: files[a.path], loader, resolveDir: dirname(a.path) };
+      });
+      b.onLoad({ filter: /.*/, namespace: "http" }, async (a) => ({
+        contents: await fetchCached(a.path),
+        loader: a.path.includes(".css") ? "css" : "js",
+      }));
+    },
+  };
+}
+
+const LINK_CSS = /<link\b[^>]*rel=["']stylesheet["'][^>]*>/g;
+const hrefOf = (tag: string) => /href=["']([^"']+)["']/.exec(tag)?.[1];
+const projectPath = (url: string) => (/^(https?:)?\/\//.test(url) ? undefined : "/" + url.replace(/^\.?\//, "").split(/[?#]/)[0]);
+
+/** Stylesheets that index.html links from the project: Vite bundles them, so we do too. */
+function linkedCss(html: string, files: Files): string[] {
+  return [...html.matchAll(LINK_CSS)].map((m) => projectPath(hrefOf(m[0]) ?? "")).filter((p): p is string => !!p && files[p] !== undefined);
+}
+
+/**
+ * The project's index.html for dist/: the entry script points at main.js,
+ * linked project stylesheets become main.css, and root-absolute URLs
+ * ("/favicon.svg", from public/) become relative, as dist/ is served under
+ * /preview/.
+ */
+function rewriteHtml(html: string, entry: string, css: boolean, files: Files) {
+  const re = new RegExp(`<script([^>]*?)src=["'](?:\\./|/)?${entry.replace(/^\//, "").replace(/\./g, "\\.")}["']([^>]*)>`);
+  let out = html.replace(re, `<script$1src="./main.js"$2>`);
+  out = out.replace(LINK_CSS, (tag) => {
+    const p = projectPath(hrefOf(tag) ?? "");
+    return p && files[p] !== undefined ? "" : tag;
+  });
+  out = out.replace(/\b(src|href)=(["'])\/(?!\/)/g, "$1=$2./");
+  if (css) out = out.replace("</head>", `  <link rel="stylesheet" href="./main.css" />\n  </head>`);
+  return out;
+}
+
+/** tsconfig.json is JSONC (comments, trailing commas). */
+export function parseJsonc(text: string): any {
+  const noComments = text.replace(/("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (m, str) => str ?? "");
+  return JSON.parse(noComments.replace(/,(\s*[}\]])/g, "$1"));
+}
+
+/**
+ * The compiler options esbuild should see. Vite's templates split them:
+ * tsconfig.json only has "references", the app's options are in
+ * tsconfig.app.json. "extends" is not followed.
+ */
+function pickTsconfig(files: Files): esbuild.TsconfigRaw | undefined {
+  for (const p of ["/tsconfig.app.json", "/tsconfig.json"]) {
+    const text = files[p];
+    if (typeof text !== "string") continue;
+    try {
+      const json = parseJsonc(text);
+      if (json.compilerOptions) return { compilerOptions: json.compilerOptions };
+    } catch {}
+  }
+  return undefined;
+}
+
+export async function bundleProject(
+  build: typeof esbuild,
+  files: Files,
+  entry: string,
+): Promise<Omit<BundleResult, "id">> {
+  const t0 = performance.now();
+  const tsconfigRaw = pickTsconfig(files);
+  const html = typeof files["/index.html"] === "string" ? (files["/index.html"] as string) : undefined;
+  // A virtual entry that also pulls in the stylesheets index.html links.
+  const css = html ? linkedCss(html, files) : [];
+  const ENTRY = "/__ide_entry__.js";
+  files = { ...files, [ENTRY]: [...css, entry].map((p) => `import ${JSON.stringify(p)};`).join("\n") };
+  try {
+    const r = await build.build({
+      entryPoints: [ENTRY],
+      bundle: true,
+      format: "esm",
+      target: "es2022",
+      write: false,
+      outdir: "/dist",
+      entryNames: "main",
+      assetNames: "assets/[name]-[hash]",
+      sourcemap: "inline",
+      tsconfigRaw,
+      plugins: [plugin(files)],
+      logLevel: "silent",
+    });
+    const outputs: Record<string, string | Uint8Array> = {};
+    for (const f of r.outputFiles) outputs[f.path] = /\.(js|css|map)$/.test(f.path) ? f.text : f.contents;
+    if (html) outputs["/dist/index.html"] = rewriteHtml(html, entry, "/dist/main.css" in outputs, files);
+    const messages = (await build.formatMessages(r.warnings, { kind: "warning" })).map(String);
+    return { ok: true, ms: performance.now() - t0, outputs, messages };
+  } catch (err) {
+    const errors = (err as esbuild.BuildFailure).errors;
+    const messages = errors ? await build.formatMessages(errors, { kind: "error" }) : [String(err)];
+    return { ok: false, ms: performance.now() - t0, outputs: {}, messages };
+  }
+}

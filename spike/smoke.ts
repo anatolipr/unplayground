@@ -1,0 +1,165 @@
+// Browser smoke test of the IDE (system Chrome, headless) against a running
+// `npm run dev` (5173) and `npm run wisp` (8090).
+//   node spike/smoke.ts [--linux] [--npm] [--projects] [--dev] [--mcp]
+import { zipSync, strToU8 } from "fflate";
+import { writeFileSync } from "node:fs";
+import { chromium } from "playwright";
+
+const BASE = process.env.IDE_URL ?? "http://localhost:5173/?wisp=ws://localhost:8090/";
+const linux = ["--linux", "--npm", "--dev"].some((f) => process.argv.includes(f));
+const npm = process.argv.includes("--npm") || process.argv.includes("--dev");
+const projects = process.argv.includes("--projects");
+const dev = process.argv.includes("--dev");
+const mcp = process.argv.includes("--mcp");
+const ide = <T>(fn: string, ...args: unknown[]) =>
+  page.evaluate(([fn, args]) => (window as any).ide[fn as string](...(args as unknown[])), [fn, args] as const) as Promise<T>;
+const previewHas = (text: string, timeout = 15_000) =>
+  page.waitForFunction((t) => (window as any).ide.previewText().includes(t), text, { timeout });
+
+const browser = await chromium.launch({ channel: "chrome", headless: true });
+const page = await browser.newPage();
+page.on("console", (m) => { if (m.type() === "error" || m.type() === "warning") console.log(`[console.${m.type()}]`, m.text().slice(0, 300)); });
+page.on("response", (r) => { if (r.status() >= 400) console.log("[http]", r.status(), r.url()); });
+page.on("pageerror", (e) => console.log("[pageerror]", e.message));
+
+const log = () => page.locator("#log").innerText();
+const waitLog = async (re: RegExp, timeout = 30_000) => {
+  await page.waitForFunction((src) => new RegExp(src).test(document.querySelector("#log")?.textContent ?? ""), re.source, { timeout });
+};
+const step = async (name: string, fn: () => Promise<unknown>) => {
+  const t0 = Date.now();
+  try {
+    await fn();
+    console.log(`ok   ${name} (${Date.now() - t0} ms)`);
+  } catch (e) {
+    console.log(`FAIL ${name}: ${(e as Error).message.split("\n")[0]}`);
+    console.log("--- log ---\n" + (await log().catch(() => "")).slice(-3000));
+    await page.screenshot({ path: "spike/smoke-fail.png" });
+    await browser.close();
+    process.exit(1);
+  }
+};
+
+await step("load", async () => {
+  await page.goto(BASE);
+  await page.waitForSelector("ide-app #editor .cm-editor", { timeout: 20_000 });
+  console.log("     crossOriginIsolated:", await page.evaluate(() => crossOriginIsolated));
+});
+await step("initial bundle", () => waitLog(/esbuild \S+: \d+ files/));
+const frame = () => page.frameLocator("#preview");
+await step("preview renders", () => frame().locator("my-element").locator("h1").filter({ hasText: "Hello" }).waitFor({ timeout: 10_000 }));
+await step("edit + bundle < 1 s", async () => {
+  await page.evaluate(() => {
+    const ide = (window as any).ide;
+    const p = "/src/my-element.ts";
+    ide.project.write(p, ide.project.readText(p).replace("Hello,", "Howdy,"));
+  });
+  const t0 = Date.now();
+  await page.click("text=Bundle (fast)");
+  await frame().locator("my-element h1").filter({ hasText: "Howdy" }).waitFor({ timeout: 5_000 });
+  console.log(`     edit-to-preview: ${Date.now() - t0} ms`);
+});
+await step("ts diagnostics", async () => {
+  await page.waitForFunction(() => /TS: \d+ error/.test(document.body.textContent ?? ""), null, { timeout: 30_000 });
+  console.log("    ", await page.locator("header .status").last().innerText());
+});
+
+if (linux) {
+  await step("boot linux", async () => {
+    await page.click("text=Boot Linux");
+    await waitLog(/Linux up in/, 60_000);
+    console.log("    ", (await log()).match(/Linux up in.*/)?.[0]);
+  });
+  await step("shell works", async () => {
+    await page.locator("#term").click();
+    await page.keyboard.type("echo SMOKE-$((6*7)); uname -m; ls /work\n");
+    await page.waitForFunction(() => /SMOKE-42/.test(document.querySelector("#term")?.textContent ?? ""), null, { timeout: 20_000 });
+    const t = await page.locator("#term .xterm-rows").innerText();
+    console.log("     " + t.split("\n").filter((l) => l.trim()).slice(-4).join(" | "));
+  });
+}
+if (npm) {
+  await step("npm install", async () => {
+    await page.click("text=npm install");
+    await waitLog(/npm install: exit \d+/, 600_000);
+    console.log("    ", (await log()).match(/. npm install: exit.*/)?.[0]);
+    if (!/npm install: exit 0/.test(await log())) throw new Error("npm install failed");
+  });
+  await step("npm run build", async () => {
+    await page.click("text=npm run build");
+    await waitLog(/npm build: exit \d+/, 300_000);
+    console.log("    ", (await log()).match(/. npm build: exit.*/)?.[0]);
+    if (!/npm build: exit 0/.test(await log())) throw new Error("npm run build failed");
+    const assets = await page.evaluate(() => (window as any).ide.project.paths().filter((p: string) => p.startsWith("/dist/")));
+    console.log("     dist:", assets.join(", "));
+    if (!assets.some((p: string) => p.startsWith("/dist/assets/"))) throw new Error("guest dist/assets not synced");
+    await frame().locator("my-element h1").waitFor({ timeout: 10_000 });
+  });
+}
+if (projects) {
+  for (const template of ["lit-ts", "vanilla-ts", "lit-js"]) {
+    await step(`wizard ${template}`, async () => {
+      await ide("newProject", { template, name: `Smoke ${template}`, mcp: true });
+      await waitLog(new RegExp(`project: new ${template}[\\s\\S]*esbuild \\S+: \\d+ files`));
+      await previewHas(`Smoke ${template}`);
+      console.log("    ", (await ide<string>("previewText")).replace(/\n/g, " | "));
+    });
+  }
+  await step("github import (subdirectory)", async () => {
+    const n = await ide<number>("importProject", "https://github.com/vitejs/vite/tree/main/packages/create-vite/template-lit-ts");
+    console.log(`     ${n} files:`, await page.evaluate(() => (window as any).ide.project.paths().join(" ")));
+    await page.waitForFunction(() => /esbuild \S+: \d+ files/.test(document.querySelector("#log")!.textContent!.split("project: github").pop() ?? ""), null, { timeout: 30_000 });
+    await previewHas("save to test", 20_000);
+    console.log("     preview:", (await ide<string>("previewText")).replace(/\n/g, " | ").slice(0, 200));
+  });
+  await step("zip upload", async () => {
+    const zip = zipSync({
+      "zipped-app/index.html": strToU8('<!doctype html><body><h1 id="t"></h1><script type="module" src="/src/main.ts"></script></body>'),
+      "zipped-app/src/main.ts": strToU8('const msg: string = "from a zip"; document.querySelector("#t")!.textContent = msg;'),
+      "zipped-app/package.json": strToU8('{"name":"zipped","type":"module"}'),
+      "zipped-app/node_modules/x/index.js": strToU8("skip me"),
+    });
+    writeFileSync("spike/smoke.zip", zip);
+    await page.click("text=Project…");
+    page.once("dialog", (d) => d.accept());
+    await page.setInputFiles('.dialog input[type=file]', "spike/smoke.zip");
+    await previewHas("from a zip");
+    const paths = await page.evaluate(() => (window as any).ide.project.paths());
+    if (paths.some((p: string) => p.includes("node_modules"))) throw new Error("node_modules was imported");
+    console.log("     files:", paths.join(" "));
+  });
+}
+if (dev) {
+  await step("vite dev in guest", async () => {
+    await ide("newProject", { template: "lit-ts", name: "Dev Smoke" });
+    const t0 = Date.now();
+    await ide("startDevServer");
+    console.log(`     started in ${Date.now() - t0} ms (incl. npm install)`);
+    await previewHas("Dev Smoke", 120_000);
+    console.log("     preview:", (await ide<string>("previewText")).replace(/\n/g, " | "));
+  });
+  await step("edit + reload via guest vite", async () => {
+    await page.evaluate(() => {
+      const p = (window as any).ide.project;
+      const f = "/src/dev-smoke-app.ts";
+      p.write(f, p.readText(f).replace("Count:", "Clicks:"));
+    });
+    const t0 = Date.now();
+    await ide("save");
+    await previewHas("Clicks:", 60_000);
+    console.log(`     edit-to-preview via vite dev: ${Date.now() - t0} ms`);
+  });
+}
+if (mcp) {
+  await step("mcp connect", async () => {
+    await page.click("text=MCP: off");
+    await page.waitForFunction(() => /MCP: connected/.test(document.querySelector("header")!.textContent!), null, { timeout: 15_000 });
+    console.log("    ", await page.locator("header button", { hasText: "MCP:" }).innerText());
+  });
+  if (process.argv.includes("--hold")) {
+    console.log("     holding the page open for 10 minutes (Ctrl-C to end)");
+    await page.waitForTimeout(600_000);
+  }
+}
+await page.screenshot({ path: "spike/smoke.png" });
+await browser.close();

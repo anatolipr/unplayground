@@ -1,0 +1,135 @@
+# unplayground
+
+A browser IDE prototype backed by [unkernel](https://github.com/pithings/unkernel), a Linux kernel compiled to WebAssembly.
+
+A browser IDE for a small Vite + Lit + TypeScript project, with two build paths:
+
+1. **Fast path (in the page).** esbuild-wasm, in a Web Worker, bundles `src/main.ts`. Bare imports come from `https://esm.sh/`. A TypeScript LanguageService in a second worker shows diagnostics in the editor.
+2. **Real Linux path.** [unkernel](https://github.com/pithings/unkernel) boots Alpine Linux in the browser. You get a shell in the terminal, and the buttons run `npm install` and `npm run build` against the same project, mounted at `/work`.
+
+Measured speeds and the places where unkernel differs from the task brief are in [NOTES.md](NOTES.md).
+
+Projects can come from a **wizard** (Lit + TS, vanilla TS, Lit + JS), a **public GitHub repository** (also a subdirectory of one), or a **zip upload**. The guest can also run the project's real **`vite dev`**, and the preview then comes from it. The IDE can register itself with **[js-bridge-mcp](https://www.npmjs.com/package/js-bridge-mcp)**, so an MCP client (an agent) can edit files, bundle, run commands in the guest and read the preview.
+
+## Run it
+
+Requirements: Node 24 or later, and a browser with JSPI (Chrome or Edge 137+, Firefox 153+, Safari 27+).
+
+```sh
+npm install
+npm run dev          # http://localhost:5173/
+```
+
+`npm run dev` first runs `scripts/fetch-distro.ts`. That script downloads the Alpine image once (about 4 MB, from the unkernel GitHub release) and copies it to `public/distros/alpine.erofs`. The browser reads it with range requests.
+
+Without a network, **Boot Linux** still gives a shell, but the npm buttons stay disabled. To enable them, run the Wisp proxy and add `?wisp=` to the URL:
+
+```sh
+npm run wisp                                   # ws://localhost:8090/
+open "http://localhost:5173/?wisp=ws://localhost:8090/"
+```
+
+## Using the IDE
+
+| Control | What it does |
+|---|---|
+| **Bundle (fast)** or Cmd/Ctrl-S | Runs esbuild on `src/main.ts`, writes `dist/main.js` and `dist/index.html`, and reloads the preview. The first run fetches Lit from esm.sh. Later runs use the cache and take tens of milliseconds. |
+| **Boot Linux** | Boots Alpine through `unkernel/web`, in a Web Worker because the page is cross-origin isolated. Mounts the project at `/work` and opens `/bin/sh -l` in the terminal. The status bar shows the boot time. |
+| **npm install** | Installs `nodejs` and `npm` with apk on first use, then runs `npm install` in `/work`. Output streams to the build log. |
+| **npm run build** | Runs `vite build` in the guest. The guest writes `dist/` and the file tree shows it. The preview reloads. |
+| **vite dev** | Runs `vite dev` in the guest (it runs `npm install` first if `node_modules/vite` is missing). The preview then comes from the guest's dev server. HMR is off. Cmd/Ctrl-S invalidates the changed modules and reloads the preview. |
+| **Project…** | A dialog with three parts. **New project** is a wizard: template, name, strict TS, and an option to make the generated app register its own MCP tools. **Public GitHub repository** takes `owner/repo`, `owner/repo#branch`, or a `github.com/…/tree/REF/sub/dir` URL. **Zip file** imports an uploaded zip; you can also drop one onto the IDE. Each of them replaces the project. |
+| **MCP: off** | Loads js-bridge-mcp's client from `http://localhost:8766` (`?mcp=URL` changes it, and the `?mcp` parameter also connects on load), registers the IDE's tools, and connects as `unkernel-ide`. |
+
+Both build paths write to the same `dist/`, so the preview shows whichever build ran last. `node_modules/` stays in the guest. It is never copied back into the project.
+
+## Project sources
+
+- **GitHub**: the page makes one GitHub API call for the file list. Without a token, GitHub allows 60 of these per hour per IP. The files come from `raw.githubusercontent.com`. Both send CORS headers, so no proxy is needed. `node_modules`, `.git` and `dist` are skipped. The limits are 3,000 files and 5 MB per file.
+- **Zip**: unzipped with `fflate`. A single top-level folder is stripped, as in GitHub's "Download ZIP" files.
+- **Fast bundle of an imported project**: the entry is the first `<script type="module">` in `index.html`. The bundler also handles:
+  - stylesheets that `index.html` links;
+  - imported assets (`.png`, `.svg`, fonts, …, emitted to `dist/assets/`);
+  - `?raw`, `?url` and `?inline` imports;
+  - root-absolute URLs from `public/`;
+  - compiler options from `tsconfig.app.json` or `tsconfig.json` (JSONC).
+
+  It does not run Vite plugins. Use the guest's `npm run build` or `vite dev` for those.
+
+## MCP (js-bridge-mcp)
+
+Start the server with `npx js-bridge-mcp`, point an MCP client at `http://localhost:8766/mcp`, and click **MCP** in the IDE. The tools appear as `unkernel_ide__*`:
+
+| Tool | Does |
+|---|---|
+| `status` | Linux, dev server, network, entry, current file |
+| `list_files`, `read_file`, `write_file`, `delete_file` | The project files. The guest's `/work` sees changes at once. |
+| `bundle`, `diagnostics` | Fast esbuild build into `dist/`; TypeScript diagnostics |
+| `boot_linux`, `run`, `npm` | Boot the guest; run a shell command in `/work` (exit code and output); `npm install` or `npm run build` |
+| `start_dev_server`, `stop_dev_server`, `reload_preview` | The guest's `vite dev` |
+| `get_preview_text`, `get_log` | What the preview shows (including shadow DOM); the build log |
+| `new_project`, `import_project` | The wizard; a GitHub import |
+
+The **New project** wizard can also make the generated app an MCP app: `src/mcp.ts` imports js-bridge-mcp's client by URL at run time and registers `get_state`, `set_count` and `set_heading`. The app then has no npm dependency on js-bridge-mcp.
+
+The IDE is cross-origin isolated (COEP `require-corp`). Cross-origin module imports therefore need CORS, and js-bridge-mcp sends `Access-Control-Allow-Origin: *` on `/tool-bus.js` and `/connect.js`. The preview iframe gets the same headers from the service worker.
+
+## How it fits together
+
+```
+ProjectFs (Map<path, contents>)  ──saved to──▶  OPFS (project.json)
+   │  ▲
+   │  └─ MemoryFs.onChange (guest writes: dist/, package-lock.json, …)
+   ▼
+ editor (CodeMirror 6) · esbuild worker · TS worker · MemoryFs mounted at /work in the guest
+   │
+   └─ service worker: /preview/* ──asks the IDE page──▶ ProjectFs /dist/*
+```
+
+- `src/project-fs.ts`: the single source of truth, persisted to OPFS.
+- `src/bundler-core.ts`, `src/bundler.worker.ts`: esbuild-wasm with a project-files and esm.sh plugin.
+- `src/ts.worker.ts`: TypeScript diagnostics. Bare imports are typed `any`.
+- `src/sw.ts`, `src/preview.ts`: the preview service worker keeps no state. It forwards each `/preview/*` request to the page over a `MessageChannel`. The page answers from `dist/`, or proxies the request to the guest's Vite with `vm.fetch()`.
+- `src/dev-server.ts`: `vite dev` in the guest. It uses a wrapper config that merges the project's config, sets `base: "/preview/"`, turns HMR off and adds an invalidate endpoint.
+- `src/importers.ts`, `src/templates.ts`: GitHub and zip import; the wizard's generators.
+- `src/mcp.ts`: the IDE's js-bridge-mcp tools.
+- `src/linux.ts`: boots unkernel, keeps the project and the guest's `/work` in sync, and runs commands.
+- `src/ide-app.ts`: the Lit UI (light DOM).
+- `template/`: the starter project. The IDE and the spike both use it.
+
+## Wisp proxy (local development only)
+
+`services/wisp/server.ts` is a minimal [Wisp v1](https://github.com/MercuryWorkshop/wisp-protocol) server written with `ws`. It carries TCP only and allows outbound connections only to these hosts and their subdomains, on ports 80 and 443:
+
+- `registry.npmjs.org`
+- `github.com` (and `codeload.github.com`, for git dependencies)
+- `dl-cdn.alpinelinux.org`, which the guest needs to `apk add nodejs npm`
+
+```sh
+npm run wisp
+PORT=9000 WISP_ALLOW=registry.npmjs.org,github.com node services/wisp/server.ts
+```
+
+It logs every connection and every blocked attempt. It has no authentication, so do not expose it beyond localhost.
+
+## Speed spike
+
+```sh
+npm run spike                                   # Node, host sockets, project on a MemoryFs
+node spike/node.mjs --local-nm                  # node_modules on the guest's own disk
+node spike/node.mjs --wisp ws://localhost:8090/ # network through the Wisp proxy
+node spike/bundle-test.ts                       # the IDE's esbuild path, in Node
+```
+
+## Browser smoke test
+
+`spike/smoke.ts` drives the IDE in headless Chrome with Playwright. It needs `npm run dev` and `npm run wisp` running:
+
+```sh
+node spike/smoke.ts                 # load, fast bundle, preview, edit-to-preview time, TS diagnostics
+node spike/smoke.ts --linux         # + boot Linux, type into the shell
+node spike/smoke.ts --npm           # + npm install, npm run build, guest dist/ in the tree
+node spike/smoke.ts --projects      # + wizard (3 templates), GitHub subdirectory import, zip upload
+node spike/smoke.ts --dev           # + vite dev in the guest, edit and reload through it
+node spike/smoke.ts --mcp --hold    # + connect to js-bridge-mcp and keep the page open for an MCP client
+```

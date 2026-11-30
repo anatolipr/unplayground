@@ -1,0 +1,79 @@
+// CodeMirror 6: one EditorView, one EditorState per open file (keeps undo).
+import { basicSetup } from "codemirror";
+import { EditorState, type Extension } from "@codemirror/state";
+import { EditorView, keymap } from "@codemirror/view";
+import { indentWithTab } from "@codemirror/commands";
+import { javascript } from "@codemirror/lang-javascript";
+import { html } from "@codemirror/lang-html";
+import { json } from "@codemirror/lang-json";
+import { lintGutter, setDiagnostics, type Diagnostic } from "@codemirror/lint";
+
+function language(path: string): Extension {
+  if (/\.(ts|tsx|mts)$/.test(path)) return javascript({ typescript: true, jsx: path.endsWith("x") });
+  if (/\.(js|jsx|mjs)$/.test(path)) return javascript({ jsx: path.endsWith("x") });
+  if (path.endsWith(".html")) return html();
+  if (path.endsWith(".json")) return json();
+  return [];
+}
+
+export type EditorHooks = {
+  onChange: (path: string, text: string) => void;
+  onSave: () => void;
+};
+
+export class Editor {
+  readonly view: EditorView;
+  path: string | undefined;
+  #states = new Map<string, EditorState>();
+
+  constructor(parent: HTMLElement, readonly hooks: EditorHooks) {
+    this.view = new EditorView({ parent });
+  }
+
+  #make(path: string, text: string): EditorState {
+    return EditorState.create({
+      doc: text,
+      extensions: [
+        basicSetup,
+        keymap.of([indentWithTab, { key: "Mod-s", preventDefault: true, run: () => (this.hooks.onSave(), true) }]),
+        language(path),
+        lintGutter(),
+        EditorView.theme({ "&": { height: "100%" }, ".cm-scroller": { fontFamily: "ui-monospace, Menlo, monospace" } }),
+        EditorView.updateListener.of((u) => {
+          if (u.docChanged) this.hooks.onChange(path, u.state.doc.toString());
+        }),
+      ],
+    });
+  }
+
+  open(path: string, text: string) {
+    if (this.path) this.#states.set(this.path, this.view.state);
+    this.path = path;
+    const saved = this.#states.get(path);
+    this.view.setState(saved && saved.doc.toString() === text ? saved : this.#make(path, text));
+  }
+
+  /** The file changed outside the editor (guest, bundler): show the new text. */
+  replace(path: string, text: string) {
+    if (path !== this.path) {
+      this.#states.delete(path);
+      return;
+    }
+    if (this.view.state.doc.toString() === text) return;
+    this.view.setState(this.#make(path, text));
+  }
+
+  close(path: string) {
+    this.#states.delete(path);
+    if (this.path === path) {
+      this.path = undefined;
+      this.view.setState(EditorState.create({ doc: "" }));
+    }
+  }
+
+  setDiagnostics(diags: Diagnostic[]) {
+    const len = this.view.state.doc.length;
+    const clamped = diags.map((d) => ({ ...d, from: Math.min(d.from, len), to: Math.min(d.to, len) }));
+    this.view.dispatch(setDiagnostics(this.view.state, clamped));
+  }
+}

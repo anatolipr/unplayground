@@ -1,0 +1,6 @@
+node_modules
+dist
+public/distros
+spike/*.log
+spike/*.png
+spike/*.zip
