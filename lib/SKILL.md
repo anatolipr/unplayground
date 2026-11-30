@@ -34,6 +34,13 @@ Start with 1 or 2. Move to 3 only when 2 fails, or when the project depends on p
 - For repeat builds, pass `persist: true` and a `projectId`, and store `/package-lock.json` (read it from `linux.fs` after an install) with the project. Pass it back in `files` next time. A repeat install then takes about 22 s instead of 75 s.
 - The CDN must send CORS headers (`Access-Control-Allow-Origin: *`) for `esbuild.wasm`, `vendor/**` and `distros/**`.
 
+## Showing progress to the user
+
+- Pass `onEvent` to `createLinux()` and `bundle()`. It reports boot stages, phases (`node-install`, `npm-install`, `npm-run`), every command's `command-start`, `output` (with stdout and stderr apart) and `command-end`, guest file changes, and every npm package `bundle()` fetches.
+- For a terminal, call `linux.attachTerminal(xtermTerminal)`. It opens an interactive shell in `/work`.
+- To let the user cancel, pass `{ signal }` to `run()`, `npmInstall()` and `npmRun()`.
+- See README.md, "Showing what it is doing".
+
 ## Minimal example
 
 ```js

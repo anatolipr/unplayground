@@ -8,7 +8,12 @@
       textarea, pre { width: 100%; min-height: 160px; font: 12px ui-monospace, Menlo, monospace; box-sizing: border-box; }
       pre { background: #f4f4f6; padding: 8px; overflow: auto; white-space: pre-wrap; }
       iframe { width: 100%; height: 160px; border: 1px solid #ccc; }
+      #status { font-weight: 600; }
+      #events { min-height: 120px; max-height: 220px; }
+      #terminal { background: #000; padding: 4px; }
+      .err { color: #c22; }
     </style>
+    <link rel="stylesheet" href="https://esm.sh/@xterm/xterm@5/css/xterm.css" />
   </head>
   <body>
     <h1>unplayground: transform, bundle, Linux</h1>
@@ -25,17 +30,45 @@ export class HelloCard extends LitElement {
       <button id="t">transform()</button>
       <button id="b">bundle() and preview</button>
       <button id="l">createLinux(): npm install + build</button>
+      <button id="cancel" disabled>Cancel</button>
       <input id="wisp" size="34" value="ws://localhost:8090/" title="Wisp proxy for createLinux()" />
     </div>
     <pre id="out">…</pre>
+    <div id="status">Idle</div>
+    <pre id="events" title="onEvent"></pre>
+    <div id="terminal" title="attachTerminal(): a shell in /work"></div>
     <iframe id="preview" title="preview"></iframe>
     <script type="module">
       import { bundle, createLinux, init, transform, VERSION } from "./unplayground.js";
+      import { Terminal } from "https://esm.sh/@xterm/xterm@5";
+      const ANSI = /\x1b\[[0-9;?]*[ -\/]*[@-~]/g;
+      const eventsEl = document.querySelector("#events");
+      const statusEl = document.querySelector("#status");
+      const line = (text, cls = "") => {
+        const span = document.createElement("span");
+        span.className = cls;
+        span.textContent = text.replace(ANSI, "");
+        eventsEl.append(span);
+        eventsEl.scrollTop = eventsEl.scrollHeight;
+      };
+      // One handler for everything the library reports.
+      const onEvent = (e) => {
+        if (e.type === "boot") statusEl.textContent = e.stage === "download" && e.total ? `Downloading Linux ${Math.round((100 * e.loaded) / e.total)}%` : `Booting Linux: ${e.stage}`;
+        else if (e.type === "ready") statusEl.textContent = `Linux ready in ${Math.round(e.bootMs)} ms`;
+        else if (e.type === "phase") statusEl.textContent = e.phase === "idle" ? "Idle" : `${e.phase} ${e.detail ?? ""}`;
+        else if (e.type === "command-start") line(`$ ${e.command}\n`);
+        else if (e.type === "output") line(e.text, e.stream === "stderr" ? "err" : "");
+        else if (e.type === "command-end") line(`[exit ${e.exitCode}, ${(e.ms / 1000).toFixed(1)} s${e.aborted ? ", aborted" : ""}]\n`);
+        else if (e.type === "bundle-start") statusEl.textContent = `Bundling ${e.entry}`;
+        else if (e.type === "fetch") line(`${e.cached ? "cached " : "fetched"} ${e.url} (${Math.round(e.ms)} ms)\n`);
+        else if (e.type === "bundle-end") statusEl.textContent = e.ok ? `Bundled in ${Math.round(e.ms)} ms` : "Bundle failed";
+        else if (e.type === "closed") statusEl.textContent = "Linux stopped";
+      };
       const out = document.querySelector("#out");
       const show = (t) => (out.textContent = t);
       const tsconfig = { compilerOptions: { experimentalDecorators: true, useDefineForClassFields: false } };
       const project = () => ({
-        "/index.html": '<!doctype html><script type="module" src="/src/main.ts"></script><hello-card name="bundle"></hello-card>',
+        "/index.html": '<!doctype html><script type="module" src="/src/main.ts"><\/script><hello-card name="bundle"></hello-card>',
         "/package.json": JSON.stringify({ type: "module", scripts: { build: "vite build" }, dependencies: { lit: "^3.3.0" }, devDependencies: { vite: "^8.0.0" } }),
         "/tsconfig.json": JSON.stringify(tsconfig),
         "/vite.config.js": 'export default { base: "./" };',
@@ -58,23 +91,28 @@ export class HelloCard extends LitElement {
         document.querySelector("#preview").srcdoc = html.replace(/<script[^>]*src="[^"]+"[^>]*><\/script>/, `<script type="module" src="${url}"><\/script>`);
       };
       document.querySelector("#b").onclick = async () => {
-        const r = await bundle({ files: project(), sourcemap: false });
+        const r = await bundle({ files: project(), sourcemap: false, onEvent });
         show(r.ok ? `bundle: ${r.ms.toFixed(0)} ms\n${Object.entries(r.outputs).map(([p, d]) => `${p}  ${d.length} bytes`).join("\n")}` : r.messages.join("\n"));
         if (r.ok) preview(r.outputs);
       };
+      let linux;
       document.querySelector("#l").onclick = async () => {
-        let log = "";
-        const append = (t) => show((log = (log + t).slice(-6000)));
-        const linux = await createLinux({ files: project(), wisp: document.querySelector("#wisp").value || undefined, onOutput: append });
-        append(`booted in ${linux.bootMs.toFixed(0)} ms\n$ npm install\n`);
-        const i = await linux.npmInstall();
-        if (i.exitCode !== 0) return append(`\nnpm install failed (${i.exitCode})`);
-        append("\n$ npm run build\n");
-        const b = await linux.npmRun("build");
-        const dist = linux.readFiles("/dist");
-        append(`\nexit ${b.exitCode}; dist: ${Object.keys(dist).join(", ")}`);
-        if (b.exitCode === 0) preview(dist);
-        await linux.close();
+        linux ??= await createLinux({ files: project(), wisp: document.querySelector("#wisp").value || undefined, onEvent });
+        if (!document.querySelector("#terminal").childElementCount) {
+          const term = new Terminal({ fontSize: 12 });
+          term.open(document.querySelector("#terminal"));
+          await linux.attachTerminal(term);
+        }
+        const ctrl = new AbortController();
+        const cancel = document.querySelector("#cancel");
+        cancel.disabled = false;
+        cancel.onclick = () => ctrl.abort();
+        const i = await linux.npmInstall("", { signal: ctrl.signal });
+        if (i.exitCode === 0) {
+          const b = await linux.npmRun("build", "", { signal: ctrl.signal });
+          if (b.exitCode === 0) preview(linux.readFiles("/dist"));
+        }
+        cancel.disabled = true;
       };
     </script>
   </body>

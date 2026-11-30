@@ -146,6 +146,21 @@ Tested from a page on another origin (`localhost:5281`), with the module served 
 - esbuild runs in its own worker (`worker: true`), made from a Blob, so it works cross-origin.
 - The kernel runs in a worker only on a same-origin, cross-origin-isolated page. Elsewhere it runs inline.
 
+## Library: progress for a host app
+
+Tested from another origin with `spike/lib-events.ts` and in `example.html`:
+
+- `bundle({ onEvent })` gives `bundle-start`, one `fetch` per esm.sh module (11 for Lit, with `cached` and the byte count), then `bundle-end`.
+- `createLinux({ onEvent })`:
+  - `boot` stages: compile, download (126 events with loaded/total, up to 13.5 MB), compiled, memory, instantiate, start; then `ready`.
+  - `phase` for node-install, npm-install, npm-run and idle.
+  - `command-start`, `output` and `command-end`, with stdout and stderr apart.
+  - `file` events for guest writes (`create` and `write /made-by-guest.txt`), and `closed`.
+- `run()` returns `stdout` and `stderr` separately.
+- An `AbortSignal` killed `sleep 30` after 805 ms (exit 137, `aborted: true`).
+- `attachTerminal(term)` runs an interactive login shell in `/work` (`TERM=xterm-256color`). It worked in `example.html` with xterm.js from esm.sh, while `npm install` ran next to it.
+- Fixed: `example.html` had a literal `</script>` inside its inline script, which ended the script early.
+
 ## Still open
 
 - `extends` pointing to an npm package (for example `@tsconfig/strictest`) in the fast path: it is reported, not applied. The guest's `tsc` applies it.

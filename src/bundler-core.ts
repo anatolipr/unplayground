@@ -20,11 +20,19 @@ const CODE = new Set(["ts", "tsx", "mts", "js", "jsx", "mjs", "css", "json"]);
 // Imported assets are emitted to dist/assets/ and imported as their URL, as Vite does.
 const ASSET = /\.(png|jpe?g|gif|webp|avif|svg|ico|bmp|woff2?|ttf|otf|eot|mp3|mp4|webm|ogg|wav|wasm|pdf)$/i;
 
-async function fetchCached(url: string): Promise<string> {
+/** A fetched import: whether it came from a cache (memory or Cache Storage), how long, how big. */
+export type FetchEvent = { url: string; cached: boolean; ms: number; bytes: number };
+
+async function fetchCached(url: string, onFetch?: (e: FetchEvent) => void): Promise<string> {
+  const t0 = performance.now();
   const hit = memCache.get(url);
-  if (hit !== undefined) return hit;
+  if (hit !== undefined) {
+    onFetch?.({ url, cached: true, ms: performance.now() - t0, bytes: hit.length });
+    return hit;
+  }
   const cache = globalThis.caches ? await caches.open("esm.sh-v1") : undefined;
   let res = await cache?.match(url);
+  const cached = !!res;
   if (!res) {
     res = await fetch(url);
     if (!res.ok) throw new Error(`GET ${url}: ${res.status}`);
@@ -33,6 +41,7 @@ async function fetchCached(url: string): Promise<string> {
   }
   const text = await res.text();
   memCache.set(url, text);
+  onFetch?.({ url, cached, ms: performance.now() - t0, bytes: text.length });
   return text;
 }
 
@@ -61,6 +70,8 @@ export type ImportOptions = {
   bareImports?: "esm.sh" | "external" | ((spec: string, versionRange: string | undefined) => string | false);
   /** URL imports ("https://cdn…/lit.js"): "bundle" (default) fetches and inlines them; "external" leaves them. */
   urlImports?: "bundle" | "external";
+  /** Called for every npm/URL import the bundler loads (cached or downloaded). */
+  onFetch?: (e: FetchEvent) => void;
 };
 
 function plugin(files: Files, opts: ImportOptions = {}): esbuild.Plugin {
@@ -123,7 +134,7 @@ function plugin(files: Files, opts: ImportOptions = {}): esbuild.Plugin {
         return { contents: files[a.path], loader, resolveDir: dirname(a.path) };
       });
       b.onLoad({ filter: /.*/, namespace: "http" }, async (a) => ({
-        contents: await fetchCached(a.path),
+        contents: await fetchCached(a.path, opts.onFetch),
         loader: a.path.includes(".css") ? "css" : "js",
       }));
     },

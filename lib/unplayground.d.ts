@@ -25,6 +25,8 @@ export type BundleInput = BundleOptions & {
   files: Files;
   /** Default: the first module script in /index.html, else /src/main.ts. */
   entry?: string;
+  /** bundle-start, a fetch event per npm/URL import, bundle-end. */
+  onEvent?: EventListener;
 };
 
 export type BundleResult = {
@@ -49,13 +51,50 @@ export type TransformOptions = {
 
 export type TransformResult = { code: string; map?: string; warnings: string[] };
 
-export type RunResult = { exitCode: number; output: string };
+export type RunResult = { exitCode: number; output: string; stdout: string; stderr: string; ms: number; aborted: boolean };
+
+export type RunOptions = {
+  root?: boolean;
+  timeoutMs?: number;
+  /** Abort the command: it gets SIGKILL and the result has aborted: true. */
+  signal?: AbortSignal;
+  onOutput?: (text: string) => void;
+  env?: Record<string, string>;
+};
+
+/** Everything the library reports while it works. */
+export type UnplaygroundEvent =
+  | { type: "boot"; stage: string; loaded?: number; total?: number } // stages: compile, download (loaded/total bytes of the kernel), compiled, memory, instantiate, start
+  | { type: "ready"; bootMs: number; persistent: boolean }
+  | { type: "phase"; phase: "node-install" | "npm-install" | "npm-run" | "idle"; detail?: string }
+  | { type: "command-start"; id: number; command: string; root: boolean }
+  | { type: "output"; id: number; stream: "stdout" | "stderr"; text: string }
+  | { type: "command-end"; id: number; command: string; exitCode: number; ms: number; aborted: boolean }
+  | { type: "file"; change: string; path: string; to?: string }
+  | { type: "log"; message: string }
+  | { type: "closed" }
+  | { type: "bundle-start"; entry: string; files: number }
+  | { type: "fetch"; url: string; cached: boolean; ms: number; bytes: number }
+  | { type: "bundle-end"; ok: boolean; ms: number; outputs: number; messages: string[] };
+
+export type EventListener = (e: UnplaygroundEvent) => void;
+
+/** What attachTerminal() needs: an xterm.js Terminal fits. */
+export interface TerminalLike {
+  readonly cols: number;
+  readonly rows: number;
+  write(data: string | Uint8Array): void;
+  onData(cb: (data: string) => void): { dispose(): void };
+  onResize?(cb: (size: { cols: number; rows: number }) => void): { dispose(): void };
+}
 
 export type LinuxOptions = {
   files?: Files;
   /** Wisp proxy URL for the VM's network (npm, apk). */
   wisp?: string;
   onOutput?: (text: string) => void;
+  /** Boot stages, phases, each command's start/output/end, guest file changes, logs. */
+  onEvent?: EventListener;
   log?: (msg: string) => void;
   memoryMiB?: number;
   worker?: boolean;
@@ -83,10 +122,14 @@ export type LinuxSession = {
   fs: WorkFs;
   bootMs: number;
   persistent: boolean;
-  run(command: string, opts?: { root?: boolean; timeoutMs?: number; onOutput?: (text: string) => void }): Promise<RunResult>;
+  /** Subscribe to events; returns the unsubscribe function. */
+  on(listener: EventListener): () => void;
+  run(command: string, opts?: RunOptions): Promise<RunResult>;
+  /** A login shell (or `command`) on a pty in /work, shown in an xterm.js-like terminal. */
+  attachTerminal(term: TerminalLike, opts?: { command?: string; args?: string[]; root?: boolean }): Promise<{ detach(): Promise<void>; ended: Promise<unknown> }>;
   ensureNode(): Promise<void>;
-  npmInstall(args?: string): Promise<RunResult>;
-  npmRun(script: string, args?: string): Promise<RunResult>;
+  npmInstall(args?: string, opts?: RunOptions): Promise<RunResult>;
+  npmRun(script: string, args?: string, opts?: RunOptions): Promise<RunResult>;
   writeFiles(files: Files): void;
   readFiles(dir?: string): Files;
   close(): Promise<void>;

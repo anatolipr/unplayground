@@ -13,7 +13,9 @@ import { bundleProject, parseJsonc, resolveTsconfig, type BundleOptions, type Fi
 import { findEntry } from "../importers";
 
 export type { BundleOptions, Files, ImportOptions } from "../bundler-core";
-export { createLinux, type LinuxOptions, type LinuxSession, type RunResult } from "./linux";
+export { createLinux, type LinuxOptions, type LinuxSession, type RunOptions, type RunResult } from "./linux";
+export type { EventListener, TerminalLike, UnplaygroundEvent } from "./events";
+import type { EventListener } from "./events";
 
 export const VERSION = __UNPLAYGROUND_VERSION__;
 
@@ -87,6 +89,8 @@ export type BundleInput = BundleOptions & {
   files: Files;
   /** Default: the first module script in /index.html, else /src/main.ts. */
   entry?: string;
+  /** bundle-start, one fetch event per npm/URL import (cached or not), bundle-end. */
+  onEvent?: EventListener;
 };
 
 export type BundleResult = {
@@ -109,8 +113,14 @@ export async function bundle(input: BundleInput): Promise<BundleResult> {
   const files = input.files;
   const view = { readText: (p: string) => (typeof files[p] === "string" ? (files[p] as string) : undefined), read: (p: string) => files[p] };
   const entry = input.entry ?? findEntry(view);
-  const r = await bundleProject(esbuild, files, entry, input);
+  const ev = input.onEvent;
+  ev?.({ type: "bundle-start", entry, files: Object.keys(files).length });
+  const r = await bundleProject(esbuild, files, entry, {
+    ...input,
+    onFetch: (f) => (input.onFetch?.(f), ev?.({ type: "fetch", ...f })),
+  });
   if (r.ok) for (const [p, d] of Object.entries(files)) if (p.startsWith("/public/")) r.outputs[(input.outdir ?? "/dist") + p.slice(7)] ??= d;
+  ev?.({ type: "bundle-end", ok: r.ok, ms: r.ms, outputs: Object.keys(r.outputs).length, messages: r.messages });
   return r;
 }
 

@@ -146,6 +146,64 @@ await linux.close();
 
 A web page cannot open TCP connections, so the VM's traffic goes through a [Wisp](https://github.com/MercuryWorkshop/wisp-protocol) proxy, a WebSocket server. Use a public one you trust, or run the small one in the unplayground repository: `npm run wisp` gives `ws://localhost:8090/`. That one only lets the VM reach `registry.npmjs.org`, `github.com` and `dl-cdn.alpinelinux.org`. If you host a proxy, restrict its outbound hosts the same way: anyone who can reach the proxy can use it.
 
+## Showing what it is doing: events, logs, a terminal
+
+Everything long-running reports what it does, so a host app can show a status line, a log panel, a progress list or a live terminal.
+
+### Events
+
+Pass `onEvent` to `createLinux()` (or call `linux.on(fn)` later), and to `bundle()`:
+
+```js
+const linux = await createLinux({ files, wisp, onEvent: show });
+const result = await bundle({ files, onEvent: show });
+
+function show(e) {
+  switch (e.type) {
+    case "boot":          return status(e.stage === "download" && e.total ? `Downloading Linux ${Math.round(100 * e.loaded / e.total)}%` : `Booting Linux: ${e.stage}`);
+    case "ready":         return status(`Linux ready in ${Math.round(e.bootMs)} ms`);
+    case "phase":         return status(e.phase === "idle" ? "Idle" : `${e.phase} ${e.detail ?? ""}`); // node-install, npm-install, npm-run
+    case "command-start": return log(`$ ${e.command}`);
+    case "output":        return log(e.text, e.stream);         // stream: "stdout" | "stderr", text as it arrives
+    case "command-end":   return log(`exit ${e.exitCode} in ${Math.round(e.ms)} ms${e.aborted ? " (aborted)" : ""}`);
+    case "file":          return fileChanged(e.path, e.change); // the guest wrote /work/<path>: create, write, remove, rename…
+    case "log":           return debug(e.message);             // unkernel diagnostics, such as "[net] wisp connected"
+    case "bundle-start":  return status(`Bundling ${e.entry} (${e.files} files)`);
+    case "fetch":         return log(`${e.cached ? "cached" : "fetched"} ${e.url} (${e.bytes} bytes, ${Math.round(e.ms)} ms)`);
+    case "bundle-end":    return status(e.ok ? `Bundled in ${Math.round(e.ms)} ms` : "Bundle failed");
+    case "closed":        return status("Linux stopped");
+  }
+}
+```
+
+- `output` text can contain ANSI colour codes (npm, Vite). Strip them with `text.replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, "")` for a plain log, or write them to a terminal.
+- `command-start`, `output` and `command-end` share an `id`, so parallel commands can be shown apart.
+- Each `run()` result also has `stdout`, `stderr`, `output` (both), `ms` and `aborted`.
+
+### A live terminal
+
+`attachTerminal()` connects a login shell in `/work` to an [xterm.js](https://xtermjs.org/) `Terminal`, or to anything with `write`, `onData`, `cols`, `rows` and optionally `onResize`. The user can type commands. Output, colours and resizes work like a real terminal.
+
+```js
+import { Terminal } from "https://esm.sh/@xterm/xterm@5";   // plus its CSS: https://esm.sh/@xterm/xterm@5/css/xterm.css
+const term = new Terminal();
+term.open(document.querySelector("#terminal"));
+const session = await linux.attachTerminal(term);            // or { command: "npm", args: ["run", "dev"] }
+// later: await session.detach();
+```
+
+Commands started with `run()` / `npmInstall()` do not appear in that shell. Show them from the `output` events. To mirror them in the same terminal, write the events there: `term.write(e.text.replace(/\n/g, "\r\n"))`.
+
+### Cancel
+
+```js
+const ctrl = new AbortController();
+cancelButton.onclick = () => ctrl.abort();
+const r = await linux.npmInstall("", { signal: ctrl.signal });   // r.aborted === true after a cancel
+```
+
+`run()` also takes `timeoutMs`.
+
 ## Errors and edge cases
 
 | Situation | What happens |
