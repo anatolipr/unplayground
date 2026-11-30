@@ -7,19 +7,38 @@ import { FitAddon } from "@xterm/addon-fit";
 import type { Pty } from "unkernel/web";
 import { DevServer } from "./dev-server";
 import { Editor } from "./editor";
+import { deviceFlowAvailable, getToken, relayUrl, setToken, signInWithDeviceFlow, whoAmI, type DeviceCode } from "./github-auth";
 import { findEntry, importGitHub, importZip } from "./importers";
+import { DEFAULT_WISP, probeWisp, resolveWisp, saveWisp } from "./network";
 import { Linux } from "./linux";
 import { connectMcp, MCP_HOST, type IdeApi } from "./mcp";
 import { deepText, type PreviewSource } from "./preview";
 import type { FileData, ProjectFs } from "./project-fs";
 import { seed } from "./seed";
 import { generate, TEMPLATES, type TemplateId } from "./templates";
+import { resolveTsconfig } from "./bundler-core";
 import { bundle, diagnose } from "./workers";
 
 type LinuxState = "off" | "booting" | "ready" | "busy";
 type TreeNode = { name: string; path: string; dir: boolean; children: TreeNode[] };
 
 const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+
+// xterm.js colours for the OS light/dark setting (One Dark / One Light).
+const darkScheme = matchMedia("(prefers-color-scheme: dark)");
+const TERM_THEMES = {
+  dark: {
+    background: "#1e2127", foreground: "#dcdfe4", cursor: "#61afef", selectionBackground: "#3e4451",
+    black: "#1e2127", red: "#e06c75", green: "#98c379", yellow: "#e5c07b", blue: "#61afef", magenta: "#c678dd", cyan: "#56b6c2", white: "#dcdfe4",
+    brightBlack: "#5c6370", brightRed: "#e06c75", brightGreen: "#98c379", brightYellow: "#e5c07b", brightBlue: "#61afef", brightMagenta: "#c678dd", brightCyan: "#56b6c2", brightWhite: "#ffffff",
+  },
+  light: {
+    background: "#ffffff", foreground: "#383a42", cursor: "#526fff", selectionBackground: "#d6e2fb",
+    black: "#383a42", red: "#e45649", green: "#50a14f", yellow: "#986801", blue: "#4078f2", magenta: "#a626a4", cyan: "#0184bc", white: "#a0a1a7",
+    brightBlack: "#696c77", brightRed: "#e45649", brightGreen: "#50a14f", brightYellow: "#986801", brightBlue: "#4078f2", brightMagenta: "#a626a4", brightCyan: "#0184bc", brightWhite: "#383a42",
+  },
+};
+const termTheme = () => (darkScheme.matches ? TERM_THEMES.dark : TERM_THEMES.light);
 const NOT_SOURCE = /^\/(dist|node_modules)\//;
 
 // No decorators here: reactive state is declared with `static properties`
@@ -37,6 +56,13 @@ export class IdeApp extends LitElement implements IdeApi {
     mcpState: { state: true },
     dialog: { state: true },
     busyMsg: { state: true },
+    ghUser: { state: true },
+    ghDevice: { state: true },
+    ghFlow: { state: true },
+    wisp: { state: true },
+    netState: { state: true },
+    netDialog: { state: true },
+    netTest: { state: true },
   };
   declare private paths: string[];
   declare private current: string | undefined;
@@ -49,10 +75,21 @@ export class IdeApp extends LitElement implements IdeApi {
   declare private mcpState: string;
   declare private dialog: boolean;
   declare private busyMsg: string;
+  /** GitHub: the signed-in user, the device code being shown, whether the relay offers sign-in. */
+  declare private ghUser: string | undefined;
+  declare private ghDevice: DeviceCode | undefined;
+  declare private ghFlow: boolean;
+  #ghAbort: AbortController | undefined;
 
   /** Set (and loaded) by main.ts before the element is connected. */
   project!: ProjectFs;
-  readonly wisp = new URLSearchParams(location.search).get("wisp") ?? undefined;
+  /** The Wisp proxy the VM uses (see network.ts), its state, and the Network dialog. */
+  declare wisp: string | undefined;
+  declare private netState: "checking" | "on" | "unreachable" | "off";
+  declare private netDialog: boolean;
+  declare private netTest: string;
+  /** The proxy Linux booted with: the VM's network is fixed at boot. */
+  #bootedWisp: string | undefined | null = null;
 
   #editor!: Editor;
   #term!: Terminal;
@@ -76,6 +113,10 @@ export class IdeApp extends LitElement implements IdeApi {
     this.mcpState = "off";
     this.dialog = false;
     this.busyMsg = "";
+    this.ghFlow = false;
+    this.netState = "checking";
+    this.netDialog = false;
+    this.netTest = "";
   }
 
   protected createRenderRoot() {
@@ -88,7 +129,7 @@ export class IdeApp extends LitElement implements IdeApi {
     this.project.onChange((e) => {
       clearTimeout(this.#treeTimer);
       this.#treeTimer = setTimeout(() => (this.paths = this.project.paths()), 50);
-      if (e.origin !== "guest") this.#dev?.changed(e.path);
+      if (e.origin !== "guest") this.#dev?.changed(e.path, e.type, !e.created);
       if (e.origin === "editor") return;
       if (e.type === "delete") this.#editor?.close(e.path);
       else this.#editor?.replace(e.path, this.project.readText(e.path) ?? "");
@@ -103,7 +144,8 @@ export class IdeApp extends LitElement implements IdeApi {
       },
       onSave: () => void this.save(),
     });
-    this.#term = new Terminal({ fontSize: 13, fontFamily: "ui-monospace, Menlo, monospace" });
+    this.#term = new Terminal({ fontSize: 13, fontFamily: "ui-monospace, Menlo, monospace", theme: termTheme() });
+    darkScheme.addEventListener("change", () => (this.#term.options.theme = termTheme()));
     this.#fit = new FitAddon();
     this.#term.loadAddon(this.#fit);
     this.#term.open(this.querySelector<HTMLElement>("#term")!);
@@ -117,6 +159,8 @@ export class IdeApp extends LitElement implements IdeApi {
     this.#openDefault();
     void this.bundleFast();
     if (new URLSearchParams(location.search).has("mcp")) void this.toggleMcp();
+    void whoAmI().then((u) => (this.ghUser = u?.login), () => setToken(undefined));
+    void this.#initNetwork();
     // Drop a .zip anywhere on the IDE to import it.
     this.addEventListener("dragover", (e) => e.preventDefault());
     this.addEventListener("drop", (e) => {
@@ -173,9 +217,9 @@ export class IdeApp extends LitElement implements IdeApi {
 
   // --- fast path -----------------------------------------------------------------
 
-  /** Cmd/Ctrl-S: bundle, or with the guest's Vite running, invalidate and reload. */
+  /** Cmd/Ctrl-S: bundle; with the guest's Vite running, push the changes now (HMR runs on its own too). */
   async save() {
-    if (this.devState === "on") await this.reloadPreview();
+    if (this.devState === "on") await this.#dev?.notify();
     else await this.bundleFast();
   }
 
@@ -197,15 +241,29 @@ export class IdeApp extends LitElement implements IdeApi {
     for (const [p, d] of this.project.files) if (p.startsWith("/public/")) this.project.write("/dist/" + p.slice(8), d, "bundler");
     for (const [p, data] of Object.entries(r.outputs)) this.project.write(p, data, "bundler");
     const kb = Object.values(r.outputs).reduce((n, t) => n + t.length, 0) / 1024;
+    this.#pluginHint();
     this.log(`✓ esbuild ${entry}: ${Object.keys(r.outputs).length} files, ${kb.toFixed(0)} KiB in ${r.ms.toFixed(0)} ms`);
     if (this.devState === "off") void this.reloadPreview();
     return r;
   }
 
+  #hinted = "";
+  /** The fast path cannot run Vite plugins: say so once per vite.config. */
+  #pluginHint() {
+    const cfgPath = ["/vite.config.ts", "/vite.config.js", "/vite.config.mts", "/vite.config.mjs"].find((p) => this.project.read(p) !== undefined);
+    const cfg = cfgPath ? this.project.readText(cfgPath) ?? "" : "";
+    const m = /plugins\s*:\s*\[([^\]]*)\]/.exec(cfg);
+    const used = m?.[1].match(/[A-Za-z_$][\w$]*\s*\(/g)?.map((x) => x.replace(/\s*\($/, "")) ?? [];
+    if (!used.length || this.#hinted === cfg) return;
+    this.#hinted = cfg;
+    this.log(`⚠ ${cfgPath} uses Vite plugins (${used.join(", ")}): Bundle (fast) cannot run them, so the preview may differ. For the real result, use "vite dev" or "npm run build" (Linux).`);
+  }
+
   async diagnostics() {
     const files: Record<string, string> = {};
     for (const p of this.project.paths()) if (/\.(tsx?|mts)$/.test(p) && !NOT_SOURCE.test(p)) files[p] = this.project.readText(p) ?? "";
-    const r = await diagnose({ files, tsconfig: this.project.readText("/tsconfig.app.json") ?? this.project.readText("/tsconfig.json") });
+    const tsconfig = resolveTsconfig(Object.fromEntries(this.project.files));
+    const r = await diagnose({ files, tsconfig: tsconfig ? JSON.stringify(tsconfig) : undefined });
     const errors = r.diags.filter((d) => d.severity === "error").length;
     this.diagSummary = `TS: ${errors} error${errors === 1 ? "" : "s"} (${r.ms.toFixed(0)} ms)`;
     if (this.#editor.path) this.#editor.setDiagnostics(r.diags.filter((d) => d.file === this.#editor.path));
@@ -233,6 +291,8 @@ export class IdeApp extends LitElement implements IdeApi {
     this.linuxState = "booting";
     this.statusText = "booting…";
     this.#term.clear();
+    await this.#netReady;
+    this.#bootedWisp = this.wisp;
     const linux = new Linux({ project: this.project, wisp: this.wisp, log: (m) => this.log(m) });
     try {
       await linux.boot((stage) => (this.statusText = `booting: ${stage}`));
@@ -246,7 +306,7 @@ export class IdeApp extends LitElement implements IdeApi {
     this.#linux = linux;
     this.linuxState = "ready";
     this.statusText = `Linux up in ${(linux.bootMs / 1000).toFixed(2)} s (${crossOriginIsolated ? "worker" : "inline"})`;
-    this.log(`✓ ${this.statusText}${this.wisp ? `, network via ${this.wisp}` : ", no network"}`);
+    this.log(`✓ ${this.statusText}${this.wisp ? `, network via ${this.wisp}` : ", no network (see the Network button)"}`);
     void linux.vm.exited.then((x) => this.log(`kernel exited: ${x.kind} ${x.code}`));
     await this.#startShell();
   }
@@ -315,7 +375,7 @@ export class IdeApp extends LitElement implements IdeApi {
       this.#dev = new DevServer(linux, out);
       await this.#dev.start();
       this.devState = "on";
-      this.log(`✓ guest vite dev up in ${((performance.now() - t0) / 1000).toFixed(1)} s; preview now comes from it (Cmd/Ctrl-S reloads)`);
+      this.log(`✓ guest vite dev up in ${((performance.now() - t0) / 1000).toFixed(1)} s; preview now comes from it, with HMR`);
       await this.reloadPreview();
     } catch (e) {
       this.log(`✗ dev server: ${(e as Error).message}`);
@@ -389,7 +449,7 @@ export class IdeApp extends LitElement implements IdeApi {
   async importProject(source: string): Promise<number> {
     this.busyMsg = `Importing ${source}…`;
     try {
-      const files = await importGitHub(source, (d, n) => (this.busyMsg = `Importing ${source}: ${d}/${n}`));
+      const files = await importGitHub(source, (d, n) => (this.busyMsg = `Importing ${source}: ${d}/${n}`), getToken());
       return await this.replaceProject(files, `github ${source}`);
     } finally {
       this.busyMsg = "";
@@ -436,6 +496,156 @@ export class IdeApp extends LitElement implements IdeApi {
       this.dialog = false;
     } catch (err) {
       alert(`Import failed: ${(err as Error).message}`);
+    }
+  }
+
+  async #githubSignIn() {
+    const relay = relayUrl(this.wisp);
+    if (!relay) return;
+    this.#ghAbort = new AbortController();
+    try {
+      const token = await signInWithDeviceFlow(relay, (c) => {
+        this.ghDevice = c;
+        window.open(c.verification_uri, "_blank", "noopener");
+      }, this.#ghAbort.signal);
+      setToken(token);
+      this.ghUser = (await whoAmI(token))?.login;
+    } catch (e) {
+      if (!this.#ghAbort.signal.aborted) alert(`GitHub sign-in failed: ${(e as Error).message}`);
+    } finally {
+      this.ghDevice = undefined;
+    }
+  }
+
+  async #githubToken(e: SubmitEvent) {
+    e.preventDefault();
+    const fd = new FormData(e.target as HTMLFormElement);
+    const token = String(fd.get("token")).trim();
+    try {
+      const user = await whoAmI(token);
+      setToken(token, fd.get("remember") === "on");
+      this.ghUser = user?.login;
+    } catch (err) {
+      alert((err as Error).message);
+    }
+  }
+
+  #githubSignOut() {
+    setToken(undefined);
+    this.ghUser = undefined;
+  }
+
+  #renderGitHubAuth() {
+    if (this.ghUser)
+      return html`<p class="dim">Signed in to GitHub as <strong>${this.ghUser}</strong>: private repositories work.
+        <button type="button" @click=${() => this.#githubSignOut()}>Sign out</button></p>`;
+    if (this.ghDevice)
+      return html`<p>Enter <code class="code">${this.ghDevice.user_code}</code> at
+        <a href=${this.ghDevice.verification_uri} target="_blank" rel="noopener">${this.ghDevice.verification_uri}</a>, then come back.
+        <button type="button" @click=${() => this.#ghAbort?.abort()}>Cancel</button></p>`;
+    return html`<details>
+      <summary class="dim">Private repository? Sign in to GitHub</summary>
+      ${this.ghFlow
+        ? html`<p><button type="button" @click=${() => this.#githubSignIn()}>Sign in with GitHub</button>
+            <span class="dim">(device flow, relayed by the Wisp server)</span></p>`
+        : html`<p class="dim">"Sign in with GitHub" needs the Wisp server started with <code>GITHUB_CLIENT_ID</code> (see README).</p>`}
+      <form class="inline" @submit=${(e: SubmitEvent) => this.#githubToken(e)}>
+        <input name="token" type="password" placeholder="or paste a token (fine-grained, Contents: read)" autocomplete="off" />
+        <label class="check"><input type="checkbox" name="remember" /> remember on this device</label>
+        <button type="submit">Use token</button>
+      </form>
+    </details>`;
+  }
+
+  // --- network --------------------------------------------------------------------
+
+  #netReady: Promise<void> = Promise.resolve();
+
+  #initNetwork() {
+    this.#netReady = (async () => {
+      const r = await resolveWisp();
+      this.wisp = r.url;
+      this.netState = !r.url ? "off" : r.source === "detected" || (await probeWisp(r.url)) ? "on" : "unreachable";
+      if (r.source === "detected") this.log(`✓ network: found a local proxy at ${r.url}`);
+      if (this.netState === "unreachable") this.log(`⚠ network: the proxy at ${r.url} does not answer (start it with: npm run wisp)`);
+    })();
+    void this.#netReady.then(() => deviceFlowAvailable(relayUrl(this.wisp)).then((ok) => (this.ghFlow = ok)));
+    return this.#netReady;
+  }
+
+  async #testProxy(url: string) {
+    this.netTest = `Testing ${url}…`;
+    this.netTest = (await probeWisp(url, 2500)) ? `✓ The proxy at ${url} answers.` : `✗ No proxy answers at ${url}. Is "npm run wisp" running?`;
+  }
+
+  async #useProxy(e: SubmitEvent) {
+    e.preventDefault();
+    const url = String(new FormData(e.target as HTMLFormElement).get("url")).trim();
+    if (!/^wss?:\/\//.test(url)) {
+      this.netTest = "The address starts with ws:// (or wss:// for a remote proxy).";
+      return;
+    }
+    await this.#testProxy(url);
+    saveWisp(url);
+    this.wisp = url;
+    this.netState = this.netTest.startsWith("✓") ? "on" : "unreachable";
+    void deviceFlowAvailable(relayUrl(url)).then((ok) => (this.ghFlow = ok));
+  }
+
+  #noProxy() {
+    saveWisp(undefined);
+    this.wisp = undefined;
+    this.netState = "off";
+    this.netTest = "";
+  }
+
+  /** Linux booted with another network setting than the current one: a reload applies it. */
+  get #needsReboot() {
+    return this.#bootedWisp !== null && this.#bootedWisp !== this.wisp;
+  }
+
+  #renderNetDialog() {
+    if (!this.netDialog) return nothing;
+    const copy = (t: string) => void navigator.clipboard.writeText(t);
+    return html`<div class="backdrop" @click=${(e: Event) => e.target === e.currentTarget && (this.netDialog = false)}>
+      <div class="dialog">
+        <h2>Network for Linux</h2>
+        <p>The Linux VM in this page needs a network for <strong>npm install</strong>, <strong>apk add</strong> and the guest's
+          <strong>vite dev</strong>. A browser page cannot open raw network connections, so the VM's traffic goes through a small
+          relay that runs on your computer (a <em>Wisp proxy</em>). It only lets the VM reach the npm registry, GitHub and the
+          Alpine package mirror.</p>
+        <p class="dim">Not needed for editing, <strong>Bundle (fast)</strong>, or the Linux shell itself.</p>
+        <div>
+          <h3>1. Start the proxy</h3>
+          <p>In a terminal, in this project's folder:</p>
+          <div class="cmd"><code>npm run wisp</code><button type="button" @click=${() => copy("npm run wisp")}>Copy</button></div>
+          <p class="dim">It listens on <code>${DEFAULT_WISP}</code>. The IDE finds it there by itself when the page loads.</p>
+        </div>
+        <form @submit=${(e: SubmitEvent) => this.#useProxy(e)}>
+          <h3>2. Connect</h3>
+          <label>Proxy address <input name="url" .value=${this.wisp ?? DEFAULT_WISP} /></label>
+          <div class="row">
+            <button type="submit">Test and use</button>
+            ${this.wisp ? html`<button type="button" @click=${() => this.#noProxy()}>Turn network off</button>` : nothing}
+          </div>
+          ${this.netTest ? html`<p>${this.netTest}</p>` : nothing}
+        </form>
+        ${this.#needsReboot
+          ? html`<p class="hint">Linux is already running with ${this.#bootedWisp ? "another network setting" : "no network"}.
+              Reload the page to restart it with the new one (your files are kept).
+              <button type="button" @click=${() => location.reload()}>Reload now</button></p>`
+          : nothing}
+        <div class="row"><span class="spacer"></span><button @click=${() => (this.netDialog = false)}>Close</button></div>
+      </div>
+    </div>`;
+  }
+
+  #netLabel() {
+    switch (this.netState) {
+      case "checking": return "Network: …";
+      case "on": return "Network: on";
+      case "unreachable": return "Network: proxy not running";
+      default: return "Network: off";
     }
   }
 
@@ -517,6 +727,7 @@ export class IdeApp extends LitElement implements IdeApi {
           <label>Repository <input name="repo" placeholder="owner/repo, owner/repo#branch, or a github.com/…/tree/… URL" /></label>
           <button type="submit">Import</button>
         </form>
+        <div class="gh-auth">${this.#renderGitHubAuth()}</div>
         <div>
           <h3>Zip file</h3>
           <p class="dim">A zip of a project directory (a single top folder is stripped; node_modules, .git and dist are skipped). You can also drop a .zip onto the IDE.</p>
@@ -533,25 +744,25 @@ export class IdeApp extends LitElement implements IdeApi {
 
   render() {
     const booted = this.linuxState === "ready" || this.linuxState === "busy";
-    const npmOff = !booted || this.linuxState === "busy" || !this.wisp;
+    const npmOff = !booted || this.linuxState === "busy" || !this.#bootedWisp;
+    const npmTitle = this.#bootedWisp ? "" : "Needs the network: click the Network button";
     return html`
       <header>
         <strong>unkernel IDE</strong>
         <button @click=${() => (this.dialog = true)}>Project…</button>
         <button @click=${() => this.bundleFast()} ?disabled=${this.bundling}>Bundle (fast)</button>
         <button @click=${() => this.bootLinux().catch(() => {})} ?disabled=${this.linuxState !== "off"}>Boot Linux</button>
-        <button @click=${() => this.npm("install").catch((e) => this.log(String(e)))} ?disabled=${npmOff}>npm install</button>
-        <button @click=${() => this.npm("build").catch((e) => this.log(String(e)))} ?disabled=${npmOff}>npm run build</button>
+        <button @click=${() => this.npm("install").catch((e) => this.log(String(e)))} ?disabled=${npmOff} title=${npmTitle}>npm install</button>
+        <button @click=${() => this.npm("build").catch((e) => this.log(String(e)))} ?disabled=${npmOff} title=${npmTitle}>npm run build</button>
         <button
           @click=${() => (this.devState === "on" ? this.stopDevServer() : this.startDevServer().catch(() => {}))}
-          ?disabled=${!booted || this.devState === "starting" || (!this.wisp && this.devState === "off")}
+          ?disabled=${!booted || this.devState === "starting" || (!this.#bootedWisp && this.devState === "off")}
           title="Run vite dev in the guest and preview it"
         >${this.devState === "on" ? "Stop vite dev" : this.devState === "starting" ? "Starting vite…" : "vite dev"}</button>
         <button @click=${() => this.toggleMcp()} title="Expose the IDE as MCP tools through js-bridge-mcp (${MCP_HOST})">MCP: ${this.mcpState}</button>
         <span class="status">${this.statusText}</span>
-        ${this.wisp
-          ? nothing
-          : html`<span class="hint">No network: add <code>?wisp=ws://localhost:8090/</code> (run <code>npm run wisp</code>) to enable npm.</span>`}
+        <button class="net ${this.netState}" @click=${() => ((this.netTest = ""), (this.netDialog = true))}
+          title="The Linux VM's internet access (needed for npm)">${this.#netLabel()}${this.#needsReboot ? " (reload to apply)" : ""}</button>
         <span class="spacer"></span>
         <span class="status">${this.diagSummary}</span>
       </header>
@@ -576,6 +787,7 @@ export class IdeApp extends LitElement implements IdeApi {
         <pre id="log"></pre>
       </footer>
       ${this.#renderDialog()}
+      ${this.#renderNetDialog()}
     `;
   }
 }

@@ -15,8 +15,16 @@
 // Outbound connections are limited to an allowlist of hosts (exact names or
 // subdomains of them). unkernel's wispBackend() sends host names, not
 // addresses, so the check sees the real name.
+//
+// The same port also relays GitHub's OAuth device flow for "Sign in with
+// GitHub" (see github-auth.ts). GitHub's /login/device/code and
+// /login/oauth/access_token send no CORS headers, so a page cannot call
+// them. The device flow needs no client secret: set GITHUB_CLIENT_ID to the
+// client ID of an OAuth App with "Enable Device Flow" ticked.
+import http from "node:http";
 import net from "node:net";
 import { WebSocketServer, type WebSocket } from "ws";
+import { handleGitHubAuth } from "./github-auth.ts";
 
 const PORT = Number(process.env.PORT ?? 8090);
 const ALLOW = (process.env.WISP_ALLOW ?? "registry.npmjs.org,github.com,codeload.github.com,dl-cdn.alpinelinux.org")
@@ -102,6 +110,13 @@ function serve(ws: WebSocket, remote: string) {
   ws.on("close", () => { for (const st of streams.values()) st.sock.destroy(); streams.clear(); });
 }
 
-const wss = new WebSocketServer({ port: PORT });
+const server = http.createServer((req, res) => {
+  if (handleGitHubAuth(req, res)) return;
+  res.writeHead(404, { "content-type": "text/plain" }).end("wisp server: connect with a WebSocket\n");
+});
+const wss = new WebSocketServer({ server });
 wss.on("connection", (ws, req) => serve(ws, req.socket.remoteAddress ?? "?"));
-console.log(`[wisp] listening on ws://localhost:${PORT}/  allow: ${ALLOW.join(", ")}`);
+server.listen(PORT, () => {
+  console.log(`[wisp] listening on ws://localhost:${PORT}/  allow: ${ALLOW.join(", ")}`);
+  console.log(`[wisp] GitHub sign-in relay: ${process.env.GITHUB_CLIENT_ID ? "on" : "off (set GITHUB_CLIENT_ID)"}`);
+});

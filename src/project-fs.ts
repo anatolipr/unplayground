@@ -3,7 +3,7 @@
 // Paths are absolute ("/src/main.ts"). It is saved to OPFS as one JSON file.
 
 export type FileData = string | Uint8Array;
-export type FsEvent = { type: "write" | "delete"; path: string; origin: string };
+export type FsEvent = { type: "write" | "delete"; path: string; origin: string; created?: boolean };
 
 const OPFS_FILE = "project.json";
 
@@ -25,7 +25,7 @@ export class ProjectFs extends EventTarget {
     const old = this.files.get(path);
     if (old === data) return;
     this.files.set(path, data);
-    this.#emit({ type: "write", path, origin });
+    this.#emit({ type: "write", path, origin, created: old === undefined });
   }
 
   delete(path: string, origin = "host") {
@@ -54,7 +54,9 @@ export class ProjectFs extends EventTarget {
     return () => this.removeEventListener("change", h);
   }
 
-  // --- OPFS persistence ---------------------------------------------------
+  // --- persistence: OPFS, else IndexedDB ------------------------------------
+  // OPFS can fail where storage is ephemeral (private windows, headless
+  // WebKit). IndexedDB still works there, at least for the session.
 
   #scheduleSave() {
     clearTimeout(this.#saveTimer);
@@ -64,24 +66,35 @@ export class ProjectFs extends EventTarget {
   async save() {
     const out: Record<string, { t?: string; b?: string }> = {};
     for (const [p, d] of this.files) out[p] = typeof d === "string" ? { t: d } : { b: toBase64(d) };
-    const dir = await navigator.storage.getDirectory();
-    const fh = await dir.getFileHandle(OPFS_FILE, { create: true });
-    const w = await fh.createWritable();
-    await w.write(JSON.stringify(out));
-    await w.close();
+    const text = JSON.stringify(out);
+    try {
+      const dir = await navigator.storage.getDirectory();
+      const fh = await dir.getFileHandle(OPFS_FILE, { create: true });
+      const w = await fh.createWritable();
+      await w.write(text);
+      await w.close();
+    } catch {
+      await idb("readwrite", (s) => s.put(text, OPFS_FILE)).catch((e) => console.warn("project not saved:", e));
+    }
   }
 
   /** Load the saved project; false if there is none. */
   async load(): Promise<boolean> {
+    let text: string | undefined;
     try {
       const dir = await navigator.storage.getDirectory();
-      const fh = await dir.getFileHandle(OPFS_FILE);
-      const json = JSON.parse(await (await fh.getFile()).text()) as Record<string, { t?: string; b?: string }>;
+      text = await (await (await dir.getFileHandle(OPFS_FILE)).getFile()).text();
+    } catch {
+      text = await idb<string | undefined>("readonly", (s) => s.get(OPFS_FILE)).catch(() => undefined);
+    }
+    if (!text) return false;
+    try {
+      const json = JSON.parse(text) as Record<string, { t?: string; b?: string }>;
       for (const [p, v] of Object.entries(json)) this.files.set(p, v.t ?? fromBase64(v.b ?? ""));
-      return this.files.size > 0;
     } catch {
       return false;
     }
+    return this.files.size > 0;
   }
 
   async reset(seed: Record<string, FileData>) {
@@ -98,4 +111,17 @@ function toBase64(u8: Uint8Array): string {
 }
 function fromBase64(s: string): Uint8Array {
   return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+}
+
+function idb<T>(mode: IDBTransactionMode, op: (s: IDBObjectStore) => IDBRequest): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open("unkernel-ide", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("project");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const req = op(open.result.transaction("project", mode).objectStore("project"));
+      req.onsuccess = () => resolve(req.result as T);
+      req.onerror = () => reject(req.error);
+    };
+  });
 }

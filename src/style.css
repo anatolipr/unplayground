@@ -1,12 +1,41 @@
+/* Light and dark follow the OS setting; the editor and terminal switch with it. */
 :root {
-  --bg: #1e1f22;
-  --panel: #2b2d31;
-  --line: #3a3c42;
-  --fg: #dcdde0;
-  --dim: #9a9ca3;
-  --accent: #5b8cff;
-  color-scheme: dark;
+  color-scheme: light dark;
   font: 13px system-ui, sans-serif;
+  --bg: #f6f7f9;
+  --panel: #eceef2;
+  --line: #d4d7de;
+  --fg: #1f2328;
+  --dim: #5b616e;
+  --accent: #2f6feb;
+  --hint: #8a5a00;
+  --ok: #1a7f37;
+  --button: #ffffff;
+  --input: #ffffff;
+  --editor-bg: #ffffff;
+  --term-bg: #ffffff;
+  --log-bg: #fafbfc;
+  --hover: #e2e5ea;
+  --active: #d6e2fb;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1e2127;
+    --panel: #262a31;
+    --line: #353a43;
+    --fg: #dcdfe4;
+    --dim: #9aa1ad;
+    --accent: #61afef;
+    --hint: #e5c07b;
+    --ok: #98c379;
+    --button: #323741;
+    --input: #1e2127;
+    --editor-bg: #282c34;
+    --term-bg: #1e2127;
+    --log-bg: #21252b;
+    --hover: #2f343d;
+    --active: #3a4558;
+  }
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
@@ -26,11 +55,11 @@ header {
 }
 header .spacer { flex: 1; }
 .status { color: var(--dim); }
-.hint { color: #e5c07b; }
+.hint { color: var(--hint); }
 code { font-family: ui-monospace, Menlo, monospace; }
 
 button {
-  background: #3b3e45; color: var(--fg); border: 1px solid var(--line);
+  background: var(--button); color: var(--fg); border: 1px solid var(--line);
   border-radius: 4px; padding: 4px 10px; cursor: pointer; font: inherit;
 }
 button:hover:not(:disabled) { border-color: var(--accent); }
@@ -41,8 +70,8 @@ aside { grid-area: tree; overflow: auto; background: var(--panel); border-right:
 .tree-tools span { flex: 1; }
 .tree-tools button { padding: 0 6px; }
 .node { display: flex; align-items: center; padding: 2px 8px; cursor: pointer; white-space: nowrap; }
-.node:hover { background: #34363c; }
-.node.active { background: #3b4766; }
+.node:hover { background: var(--hover); }
+.node.active { background: var(--active); }
 .node span { flex: 1; overflow: hidden; text-overflow: ellipsis; }
 .node .x { visibility: hidden; padding: 0 4px; border: 0; background: none; color: var(--dim); }
 .node:hover .x { visibility: visible; }
@@ -58,10 +87,10 @@ main { grid-area: editor; display: flex; flex-direction: column; min-width: 0; }
 #preview { flex: 1; border: 0; background: white; }
 
 footer { grid-area: bottom; display: grid; grid-template-columns: 1fr 1fr; border-top: 1px solid var(--line); min-height: 0; }
-#term { padding: 4px; background: #000; min-height: 0; overflow: hidden; }
+#term { padding: 4px; background: var(--term-bg); min-height: 0; overflow: hidden; }
 #log {
   margin: 0; padding: 6px 10px; overflow: auto; white-space: pre-wrap; word-break: break-word;
-  font: 12px ui-monospace, Menlo, monospace; background: #17181a; border-left: 1px solid var(--line);
+  font: 12px ui-monospace, Menlo, monospace; background: var(--log-bg); border-left: 1px solid var(--line);
 }
 
 .dim { color: var(--dim); }
@@ -76,9 +105,20 @@ footer { grid-area: bottom; display: grid; grid-template-columns: 1fr 1fr; borde
 .dialog label { display: grid; gap: 4px; }
 .dialog label.check { display: flex; gap: 6px; align-items: center; }
 .dialog input:not([type=checkbox]), .dialog select {
-  background: #1e1f22; color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 5px 8px; font: inherit;
+  background: var(--input); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 5px 8px; font: inherit;
 }
 .dialog button[type=submit] { justify-self: start; }
 .dialog p { margin: 0; }
 .row { display: flex; gap: 8px; }
 .spacer { flex: 1; }
+.dialog .gh-auth { border-top: 0; padding-top: 0; }
+.dialog details > summary { cursor: pointer; }
+.dialog form.inline { border-top: 0; padding-top: 6px; }
+.dialog code.code { font-size: 15px; padding: 2px 6px; background: var(--input); border: 1px solid var(--line); border-radius: 4px; }
+.dialog a { color: var(--accent); }
+button.net.on { color: var(--ok); border-color: var(--ok); }
+button.net.off, button.net.unreachable { color: var(--hint); border-color: var(--hint); }
+.cmd { display: flex; gap: 8px; align-items: center; background: var(--input); border: 1px solid var(--line); border-radius: 4px; padding: 6px 8px; }
+.cmd code { flex: 1; }
+.dialog > p { margin: 0; line-height: 1.45; }
+.dialog > div.row { display: flex; border-top: 0; padding-top: 0; }

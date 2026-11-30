@@ -82,12 +82,17 @@ Found in the browser:
 - **Nodes in the preview iframe belong to another realm.** `instanceof Element` is false for them, so `get_preview_text` uses `nodeType` checks.
 - **`esbuild-wasm`'s `browser` entry is UMD.** The worker imports `esbuild-wasm/esm/browser.js`.
 
-## Guest `vite dev`
+## Guest `vite dev`, with HMR
 
-- The preview service worker forwards `/preview/*` to the page. The page sends each request to the guest's `127.0.0.1:5173` with `vm.fetch()`, over vsock with no network.
-- Vite runs from a wrapper config (`~/.unkernel-ide.vite.config.mjs`, loaded with `--configLoader native`). The wrapper merges the project's own config and sets `base: "/preview/"` and `server.hmr: false`. It also adds a `/__ide/invalidate?file=…` middleware that invalidates modules in every environment's module graph.
-- **HMR is off.** Vite's HMR client would open its WebSocket to the IDE's own origin, and a service worker cannot carry WebSockets. Bridging HMR would mean shimming `WebSocket` in the preview and tunnelling it to the guest with `vm.connect()`. That is not built.
-- A save invalidates the changed modules and reloads the preview. That takes about 0.7 s, against about 0.24 s for the fast path.
+- **HTTP**: the preview service worker forwards `/preview/*` to the page. The page sends each request to the guest's `127.0.0.1:5173` with `vm.fetch()`, over vsock with no network. Vite runs from a wrapper config (`~/.unkernel-ide.vite.config.mjs`, loaded with `--configLoader native`) that merges the project's own config and sets `base: "/preview/"`.
+- **The HMR socket**: a service worker cannot carry WebSockets. The page injects a small shim into the preview's HTML. The shim replaces `WebSocket` only for Vite's `vite-hmr` and `vite-ping` protocols, and posts a `MessagePort` to the IDE page. The page opens a raw TCP stream to the guest's Vite with `vm.connect(5173)`. Over that stream it runs a small RFC 6455 client (`src/ws-tunnel.ts`): the handshake, masked client frames, fragmentation, and ping/pong.
+- **File changes**:
+  - The guest sees a host write on its 9p mount only when its metadata cache expires. The mount has `metatimeout=1000`, and a measured write was invisible for 0 to 500 ms and visible at 1000 ms.
+  - The guest gets no inotify events for host writes.
+  - So the IDE first runs `echo 2 > /proc/sys/vm/drop_caches` as root (8 ms), which drops dentries and inodes. `echo 1` is unsafe: it returned a truncated file, because the stale size stayed cached.
+  - The IDE then calls `/__ide/changed?file=…&type=change|add|unlink`, which emits the events on Vite's watcher, so Vite runs its normal HMR path.
+  - Vite's own watcher ignores everything.
+- **Measured in Chrome**: a CSS edit is hot-swapped in place in **about 0.2 s**, with no reload. A `.ts` edit to a Lit element takes about 1 s, because Vite sends `full-reload` over the HMR socket. Lit elements have no HMR boundary, so the same happens with Vite on a normal machine.
 
 ## js-bridge-mcp
 
@@ -96,9 +101,28 @@ Found in the browser:
 - A wizard project with "register MCP tools" connected from inside the preview iframe as its own app (`smoke-lit-ts`).
 - Fixed after testing: `bundle` returned the whole bundle (about 85 KB). It now returns file names and timings.
 
-## Not done
+## Browsers
 
-- Private GitHub repositories (no token support).
-- Following `extends` in tsconfig.
-- HMR in the guest.
-- Testing in Firefox and Safari.
+Results of `spike/smoke.ts --linux` (load, bundle, preview, diagnostics, boot, shell):
+
+| Browser | Boot Linux | Edit to preview (fast path) |
+|---|---:|---:|
+| Chrome (system) | 0.32 s | 0.24 s |
+| Firefox 153 (Playwright) | 1.0–1.1 s | 0.87 s |
+| WebKit 26.5 (Playwright) | 0.46 s | 0.28 s |
+
+- WebKit 26.5 already has JSPI.
+- Headless WebKit throws `UnknownError` from OPFS, because its storage is ephemeral. Safari's private windows are similar. The project store falls back to IndexedDB.
+- Only Chrome has run the full suite (npm, guest `vite dev`, projects, MCP). Firefox and WebKit have run the `--linux` level.
+
+## Private GitHub repositories and sign-in
+
+- A token (pasted, or from the device flow) makes the importer fetch through `api.github.com`. It uses the tree call, then `git/blobs/{sha}` with `Accept: application/vnd.github.raw+json`. The API allows `Authorization` from any origin (checked with a CORS preflight).
+- Checked: the anonymous path on a public repository (11 files, a PNG intact); the blob endpoint, which answered 200; and the relay, which reaches GitHub (with a dummy client ID GitHub answered `Not Found`) and refuses non-loopback origins with 403.
+- **Not tested end to end**: a real device-flow sign-in and a private-repository import. They need a registered OAuth App and a GitHub login. I did not use the local `gh` credentials for testing.
+
+## Still open
+
+- `extends` pointing to an npm package (for example `@tsconfig/strictest`) in the fast path: it is reported, not applied. The guest's `tsc` applies it.
+- Vite plugins in the fast path: they cannot run in a page. The IDE detects them and points to the guest.
+- The VM's network is chosen at boot. Changing it needs a page reload, because unkernel runs one kernel per thread.

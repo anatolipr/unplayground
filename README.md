@@ -13,7 +13,7 @@ Projects can come from a **wizard** (Lit + TS, vanilla TS, Lit + JS), a **public
 
 ## Run it
 
-Requirements: Node 24 or later, and a browser with JSPI (Chrome or Edge 137+, Firefox 153+, Safari 27+).
+Requirements: Node 24 or later, and a browser with JSPI. Tested with Chrome, Firefox 153 and WebKit 26.5 (Playwright's builds; see "Browser smoke test").
 
 ```sh
 npm install
@@ -22,12 +22,15 @@ npm run dev          # http://localhost:5173/
 
 `npm run dev` first runs `scripts/fetch-distro.ts`. That script downloads the Alpine image once (about 4 MB, from the unkernel GitHub release) and copies it to `public/distros/alpine.erofs`. The browser reads it with range requests.
 
-Without a network, **Boot Linux** still gives a shell, but the npm buttons stay disabled. To enable them, run the Wisp proxy and add `?wisp=` to the URL:
+Without a network, **Boot Linux** still gives a shell, but the npm buttons stay disabled. For the network, start the local proxy in a second terminal:
 
 ```sh
 npm run wisp                                   # ws://localhost:8090/
-open "http://localhost:5173/?wisp=ws://localhost:8090/"
 ```
+
+The IDE finds it on page load, and the **Network** button in the toolbar turns green. The button opens a dialog that explains the proxy, tests an address and saves it. `?wisp=URL` in the page URL still overrides it. The VM's network is fixed when Linux boots. If you change it later, reload the page (your files are kept).
+
+The IDE follows the OS light or dark setting (editor: One Dark or the default light theme; the terminal matches).
 
 ## Using the IDE
 
@@ -37,7 +40,8 @@ open "http://localhost:5173/?wisp=ws://localhost:8090/"
 | **Boot Linux** | Boots Alpine through `unkernel/web`, in a Web Worker because the page is cross-origin isolated. Mounts the project at `/work` and opens `/bin/sh -l` in the terminal. The status bar shows the boot time. |
 | **npm install** | Installs `nodejs` and `npm` with apk on first use, then runs `npm install` in `/work`. Output streams to the build log. |
 | **npm run build** | Runs `vite build` in the guest. The guest writes `dist/` and the file tree shows it. The preview reloads. |
-| **vite dev** | Runs `vite dev` in the guest (it runs `npm install` first if `node_modules/vite` is missing). The preview then comes from the guest's dev server. HMR is off. Cmd/Ctrl-S invalidates the changed modules and reloads the preview. |
+| **vite dev** | Runs `vite dev` in the guest (it runs `npm install` first if `node_modules/vite` is missing). The preview then comes from the guest's dev server, with HMR: CSS is swapped in place (about 0.2 s), and modules without an HMR boundary, such as Lit elements, get the full reload Vite asks for (about 1 s). |
+| **Network** | The VM's internet access: on, off, or "proxy not running". Opens the network dialog. |
 | **Project…** | A dialog with three parts. **New project** is a wizard: template, name, strict TS, and an option to make the generated app register its own MCP tools. **Public GitHub repository** takes `owner/repo`, `owner/repo#branch`, or a `github.com/…/tree/REF/sub/dir` URL. **Zip file** imports an uploaded zip; you can also drop one onto the IDE. Each of them replaces the project. |
 | **MCP: off** | Loads js-bridge-mcp's client from `http://localhost:8766` (`?mcp=URL` changes it, and the `?mcp` parameter also connects on load), registers the IDE's tools, and connects as `unkernel-ide`. |
 
@@ -45,16 +49,21 @@ Both build paths write to the same `dist/`, so the preview shows whichever build
 
 ## Project sources
 
-- **GitHub**: the page makes one GitHub API call for the file list. Without a token, GitHub allows 60 of these per hour per IP. The files come from `raw.githubusercontent.com`. Both send CORS headers, so no proxy is needed. `node_modules`, `.git` and `dist` are skipped. The limits are 3,000 files and 5 MB per file.
+- **GitHub**: the page makes one GitHub API call for the file list. Without a token, GitHub allows 60 of these per hour per IP, and the files come from `raw.githubusercontent.com`. Both send CORS headers, so no proxy is needed. `node_modules`, `.git` and `dist` are skipped. The limits are 3,000 files and 5 MB per file.
+- **Private GitHub repositories**: in the Project dialog, choose "Private repository? Sign in to GitHub". Then either:
+  - **Sign in with GitHub** (OAuth device flow): you enter a short code at github.com/login/device. Organizations with SAML SSO ask you to authorize the token there. GitHub's token endpoints send no CORS headers, so the Wisp server relays the two calls (`/github/device/code`, `/github/device/token`). It needs only a client ID, no secret. One-time setup: create a GitHub OAuth App (Settings, Developer settings, OAuth Apps), tick **Enable Device Flow**, and start the server with `GITHUB_CLIENT_ID=<client id> npm run wisp`. `GITHUB_SCOPE` defaults to `repo`. The relay answers pages on `localhost` only (`AUTH_ALLOW_ORIGINS` adds more) and never stores or logs the token.
+  - **Paste a token**: a fine-grained personal access token with Contents: read.
+
+  The token stays in the tab (`sessionStorage`), or in `localStorage` with "remember". It is sent only to `api.github.com`. With a token, files come through the API's blob endpoint, which accepts an `Authorization` header from a page.
 - **Zip**: unzipped with `fflate`. A single top-level folder is stripped, as in GitHub's "Download ZIP" files.
 - **Fast bundle of an imported project**: the entry is the first `<script type="module">` in `index.html`. The bundler also handles:
   - stylesheets that `index.html` links;
   - imported assets (`.png`, `.svg`, fonts, …, emitted to `dist/assets/`);
   - `?raw`, `?url` and `?inline` imports;
   - root-absolute URLs from `public/`;
-  - compiler options from `tsconfig.app.json` or `tsconfig.json` (JSONC).
+  - compiler options from `tsconfig.app.json` or `tsconfig.json` (JSONC), following relative `extends` (an `extends` to an npm package is reported and skipped).
 
-  It does not run Vite plugins. Use the guest's `npm run build` or `vite dev` for those.
+  It cannot run Vite plugins, which are Node code. When `vite.config` uses plugins, the log names them and points to the guest's `vite dev` or `npm run build`, which do run them.
 
 ## MCP (js-bridge-mcp)
 
@@ -90,7 +99,12 @@ ProjectFs (Map<path, contents>)  ──saved to──▶  OPFS (project.json)
 - `src/bundler-core.ts`, `src/bundler.worker.ts`: esbuild-wasm with a project-files and esm.sh plugin.
 - `src/ts.worker.ts`: TypeScript diagnostics. Bare imports are typed `any`.
 - `src/sw.ts`, `src/preview.ts`: the preview service worker keeps no state. It forwards each `/preview/*` request to the page over a `MessageChannel`. The page answers from `dist/`, or proxies the request to the guest's Vite with `vm.fetch()`.
-- `src/dev-server.ts`: `vite dev` in the guest. It uses a wrapper config that merges the project's config, sets `base: "/preview/"`, turns HMR off and adds an invalidate endpoint.
+- `src/dev-server.ts`, `src/ws-tunnel.ts`: `vite dev` in the guest, with HMR.
+  - A wrapper config merges the project's config and sets `base: "/preview/"`.
+  - The page injects a WebSocket shim into the preview's HTML, so the `vite-hmr` socket becomes a `MessagePort` to the IDE page.
+  - The page speaks WebSocket to the guest's Vite over `vm.connect()`.
+  - File changes reach Vite through `/__ide/changed`, after the guest's 9p caches are dropped.
+- `src/network.ts`: finds the Wisp proxy. `src/github-auth.ts`: GitHub token and device-flow sign-in.
 - `src/importers.ts`, `src/templates.ts`: GitHub and zip import; the wizard's generators.
 - `src/mcp.ts`: the IDE's js-bridge-mcp tools.
 - `src/linux.ts`: boots unkernel, keeps the project and the guest's `/work` in sync, and runs commands.
@@ -110,7 +124,7 @@ npm run wisp
 PORT=9000 WISP_ALLOW=registry.npmjs.org,github.com node services/wisp/server.ts
 ```
 
-It logs every connection and every blocked attempt. It has no authentication, so do not expose it beyond localhost.
+It logs every connection and every blocked attempt. It has no authentication, so do not expose it beyond localhost. The same port also serves the GitHub sign-in relay (see "Project sources").
 
 ## Speed spike
 
@@ -132,4 +146,5 @@ node spike/smoke.ts --npm           # + npm install, npm run build, guest dist/ 
 node spike/smoke.ts --projects      # + wizard (3 templates), GitHub subdirectory import, zip upload
 node spike/smoke.ts --dev           # + vite dev in the guest, edit and reload through it
 node spike/smoke.ts --mcp --hold    # + connect to js-bridge-mcp and keep the page open for an MCP client
+node spike/smoke.ts --linux --browser firefox   # or webkit: Playwright's builds (npx playwright install webkit)
 ```

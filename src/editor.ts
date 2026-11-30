@@ -1,6 +1,7 @@
 // CodeMirror 6: one EditorView, one EditorState per open file (keeps undo).
 import { basicSetup } from "codemirror";
-import { EditorState, type Extension } from "@codemirror/state";
+import { Compartment, EditorState, type Extension } from "@codemirror/state";
+import { oneDark } from "@codemirror/theme-one-dark";
 import { EditorView, keymap } from "@codemirror/view";
 import { indentWithTab } from "@codemirror/commands";
 import { javascript } from "@codemirror/lang-javascript";
@@ -16,6 +17,13 @@ function language(path: string): Extension {
   return [];
 }
 
+// The editor follows the OS light/dark setting, as the rest of the IDE does.
+const dark = matchMedia("(prefers-color-scheme: dark)");
+const themeFor = (isDark: boolean): Extension =>
+  isDark
+    ? [oneDark, EditorView.theme({ "&": { backgroundColor: "var(--editor-bg)" }, ".cm-gutters": { backgroundColor: "var(--editor-bg)" } }, { dark: true })]
+    : EditorView.theme({ "&": { backgroundColor: "var(--editor-bg)" }, ".cm-gutters": { backgroundColor: "var(--panel)", color: "var(--dim)", borderRight: "1px solid var(--line)" } });
+
 export type EditorHooks = {
   onChange: (path: string, text: string) => void;
   onSave: () => void;
@@ -25,9 +33,14 @@ export class Editor {
   readonly view: EditorView;
   path: string | undefined;
   #states = new Map<string, EditorState>();
+  #theme = new Compartment();
 
   constructor(parent: HTMLElement, readonly hooks: EditorHooks) {
     this.view = new EditorView({ parent });
+    dark.addEventListener("change", () => {
+      this.view.dispatch({ effects: this.#theme.reconfigure(themeFor(dark.matches)) });
+      this.#states.clear();
+    });
   }
 
   #make(path: string, text: string): EditorState {
@@ -37,6 +50,7 @@ export class Editor {
         basicSetup,
         keymap.of([indentWithTab, { key: "Mod-s", preventDefault: true, run: () => (this.hooks.onSave(), true) }]),
         language(path),
+        this.#theme.of(themeFor(dark.matches)),
         lintGutter(),
         EditorView.theme({ "&": { height: "100%" }, ".cm-scroller": { fontFamily: "ui-monospace, Menlo, monospace" } }),
         EditorView.updateListener.of((u) => {
@@ -67,7 +81,7 @@ export class Editor {
     this.#states.delete(path);
     if (this.path === path) {
       this.path = undefined;
-      this.view.setState(EditorState.create({ doc: "" }));
+      this.view.setState(EditorState.create({ doc: "", extensions: [this.#theme.of(themeFor(dark.matches))] }));
     }
   }
 

@@ -139,20 +139,45 @@ export function parseJsonc(text: string): any {
 }
 
 /**
- * The compiler options esbuild should see. Vite's templates split them:
- * tsconfig.json only has "references", the app's options are in
- * tsconfig.app.json. "extends" is not followed.
+ * The project's compiler options, as tsc would see them. Vite's templates
+ * split them: tsconfig.json only has "references", the app's options are in
+ * tsconfig.app.json. "extends" is followed within the project (relative
+ * paths, also arrays of them); a package ("@tsconfig/strictest") is not.
  */
-function pickTsconfig(files: Files): esbuild.TsconfigRaw | undefined {
-  for (const p of ["/tsconfig.app.json", "/tsconfig.json"]) {
-    const text = files[p];
-    if (typeof text !== "string") continue;
+export function resolveTsconfig(files: Files, warn: (msg: string) => void = () => {}): { compilerOptions: Record<string, unknown> } | undefined {
+  const load = (path: string, depth: number): Record<string, unknown> | undefined => {
+    const text = files[path];
+    if (typeof text !== "string" || depth > 8) return undefined;
+    let json: { extends?: string | string[]; compilerOptions?: Record<string, unknown> };
     try {
-      const json = parseJsonc(text);
-      if (json.compilerOptions) return { compilerOptions: json.compilerOptions };
-    } catch {}
+      json = parseJsonc(text);
+    } catch {
+      warn(`${path}: not valid JSON`);
+      return undefined;
+    }
+    let merged: Record<string, unknown> = {};
+    for (const ext of [json.extends ?? []].flat()) {
+      if (!ext.startsWith(".")) {
+        warn(`${path}: "extends": "${ext}" is a package; its options are not applied in the fast path`);
+        continue;
+      }
+      let target = join(dirname(path), ext);
+      if (files[target] === undefined && files[target + ".json"] !== undefined) target += ".json";
+      const base = load(target, depth + 1);
+      if (base) merged = { ...merged, ...base };
+      else warn(`${path}: "extends": "${ext}" not found in the project`);
+    }
+    return json.compilerOptions || Object.keys(merged).length ? { ...merged, ...json.compilerOptions } : undefined;
+  };
+  for (const p of ["/tsconfig.app.json", "/tsconfig.json"]) {
+    const opts = load(p, 0);
+    if (opts) return { compilerOptions: opts };
   }
   return undefined;
+}
+
+function pickTsconfig(files: Files, warn: (m: string) => void): esbuild.TsconfigRaw | undefined {
+  return resolveTsconfig(files, warn) as esbuild.TsconfigRaw | undefined;
 }
 
 export async function bundleProject(
@@ -161,7 +186,8 @@ export async function bundleProject(
   entry: string,
 ): Promise<Omit<BundleResult, "id">> {
   const t0 = performance.now();
-  const tsconfigRaw = pickTsconfig(files);
+  const warnings: string[] = [];
+  const tsconfigRaw = pickTsconfig(files, (m) => warnings.push(m));
   const html = typeof files["/index.html"] === "string" ? (files["/index.html"] as string) : undefined;
   // A virtual entry that also pulls in the stylesheets index.html links.
   const css = html ? linkedCss(html, files) : [];
@@ -185,7 +211,7 @@ export async function bundleProject(
     const outputs: Record<string, string | Uint8Array> = {};
     for (const f of r.outputFiles) outputs[f.path] = /\.(js|css|map)$/.test(f.path) ? f.text : f.contents;
     if (html) outputs["/dist/index.html"] = rewriteHtml(html, entry, "/dist/main.css" in outputs, files);
-    const messages = (await build.formatMessages(r.warnings, { kind: "warning" })).map(String);
+    const messages = [...warnings, ...(await build.formatMessages(r.warnings, { kind: "warning" })).map(String)];
     return { ok: true, ms: performance.now() - t0, outputs, messages };
   } catch (err) {
     const errors = (err as esbuild.BuildFailure).errors;

@@ -3,7 +3,7 @@
 //   node spike/smoke.ts [--linux] [--npm] [--projects] [--dev] [--mcp]
 import { zipSync, strToU8 } from "fflate";
 import { writeFileSync } from "node:fs";
-import { chromium } from "playwright";
+import { chromium, firefox, webkit } from "playwright";
 
 const BASE = process.env.IDE_URL ?? "http://localhost:5173/?wisp=ws://localhost:8090/";
 const linux = ["--linux", "--npm", "--dev"].some((f) => process.argv.includes(f));
@@ -16,7 +16,12 @@ const ide = <T>(fn: string, ...args: unknown[]) =>
 const previewHas = (text: string, timeout = 15_000) =>
   page.waitForFunction((t) => (window as any).ide.previewText().includes(t), text, { timeout });
 
-const browser = await chromium.launch({ channel: "chrome", headless: true });
+// --browser chrome (default: the system Chrome) | firefox | webkit (Playwright's builds)
+const which = process.argv[process.argv.indexOf("--browser") + 1] ?? "chrome";
+const browser = process.argv.includes("--browser") && which !== "chrome"
+  ? await (which === "firefox" ? firefox : webkit).launch({ headless: true })
+  : await chromium.launch({ channel: "chrome", headless: true });
+console.log(`browser: ${which} ${browser.version()}`);
 const page = await browser.newPage();
 page.on("console", (m) => { if (m.type() === "error" || m.type() === "warning") console.log(`[console.${m.type()}]`, m.text().slice(0, 300)); });
 page.on("response", (r) => { if (r.status() >= 400) console.log("[http]", r.status(), r.url()); });
@@ -138,16 +143,31 @@ if (dev) {
     await previewHas("Dev Smoke", 120_000);
     console.log("     preview:", (await ide<string>("previewText")).replace(/\n/g, " | "));
   });
-  await step("edit + reload via guest vite", async () => {
+  await step("HMR via guest vite", async () => {
+    // A Lit .ts module has no HMR boundary: Vite sends "full-reload" over the HMR socket.
     await page.evaluate(() => {
       const p = (window as any).ide.project;
       const f = "/src/dev-smoke-app.ts";
       p.write(f, p.readText(f).replace("Count:", "Clicks:"));
     });
     const t0 = Date.now();
-    await ide("save");
     await previewHas("Clicks:", 60_000);
-    console.log(`     edit-to-preview via vite dev: ${Date.now() - t0} ms`);
+    console.log(`     .ts edit, reload pushed by Vite over HMR: ${Date.now() - t0} ms`);
+    // CSS is hot-swapped in place: the page must not reload.
+    await page.waitForTimeout(500);
+    await page.evaluate(() => ((document.querySelector("#preview") as HTMLIFrameElement).contentWindow as any).__noReload = true);
+    const css0 = Date.now();
+    await page.evaluate(() => {
+      const p = (window as any).ide.project;
+      p.write("/src/style.css", p.readText("/src/style.css") + "\nbody { background-color: rgb(1, 2, 3); }\n");
+    });
+    await page.waitForFunction(() => {
+      const d = (document.querySelector("#preview") as HTMLIFrameElement).contentDocument!;
+      return getComputedStyle(d.body).backgroundColor === "rgb(1, 2, 3)";
+    }, null, { timeout: 30_000 });
+    console.log(`     CSS hot update: ${Date.now() - css0} ms`);
+    const kept = await page.evaluate(() => ((document.querySelector("#preview") as HTMLIFrameElement).contentWindow as any).__noReload === true);
+    if (!kept) throw new Error("the preview reloaded on a CSS edit: HMR did not apply it in place");
   });
 }
 if (mcp) {

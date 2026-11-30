@@ -47,21 +47,33 @@ export function parseGitHub(spec: string): GitHubRef {
 }
 
 /**
- * One API call for the file list (unauthenticated: 60 per hour per IP),
- * then the files from raw.githubusercontent.com. Both send CORS headers.
+ * One API call for the file list, then the files. Without a token (public
+ * repositories): the list counts against 60 API calls per hour per IP, and
+ * files come from raw.githubusercontent.com. With a token (private
+ * repositories, 5,000 calls per hour): every file comes through the API's
+ * blob endpoint, which accepts an Authorization header from a page (CORS).
  */
-export async function importGitHub(spec: string, onProgress?: (done: number, total: number) => void): Promise<Record<string, FileData>> {
+export async function importGitHub(
+  spec: string,
+  onProgress?: (done: number, total: number) => void,
+  token?: string,
+): Promise<Record<string, FileData>> {
   const g = parseGitHub(spec);
   const api = `https://api.github.com/repos/${g.owner}/${g.repo}`;
+  const auth: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
   const json = async (u: string) => {
-    const r = await fetch(u, { headers: { Accept: "application/vnd.github+json" } });
-    if (!r.ok) throw new Error(`GET ${u}: ${r.status} ${(await r.json().catch(() => ({}))).message ?? ""}`);
+    const r = await fetch(u, { headers: { Accept: "application/vnd.github+json", ...auth } });
+    if (!r.ok) {
+      const msg = (await r.json().catch(() => ({}))).message ?? "";
+      const hint = r.status === 404 && !token ? " (private repository? sign in with GitHub or paste a token)" : "";
+      throw new Error(`GET ${u}: ${r.status} ${msg}${hint}`);
+    }
     return r.json();
   };
   const ref: string = g.ref ?? (await json(api)).default_branch;
   const tree = await json(`${api}/git/trees/${encodeURIComponent(ref)}?recursive=1`);
   const prefix = g.dir ? g.dir + "/" : "";
-  const blobs = (tree.tree as { path: string; type: string; size?: number }[]).filter(
+  const blobs = (tree.tree as { path: string; type: string; size?: number; sha: string }[]).filter(
     (t) => t.type === "blob" && t.path.startsWith(prefix) && !SKIP.test(t.path) && (t.size ?? 0) <= MAX_FILE_BYTES,
   );
   if (blobs.length > MAX_FILES) throw new Error(`${blobs.length} files: more than ${MAX_FILES}`);
@@ -72,8 +84,10 @@ export async function importGitHub(spec: string, onProgress?: (done: number, tot
   const queue = [...blobs];
   const worker = async () => {
     for (let b = queue.shift(); b; b = queue.shift()) {
-      const u = `https://raw.githubusercontent.com/${g.owner}/${g.repo}/${encodeURIComponent(ref)}/${b.path.split("/").map(encodeURIComponent).join("/")}`;
-      const r = await fetch(u);
+      const u = token
+        ? `${api}/git/blobs/${b.sha}`
+        : `https://raw.githubusercontent.com/${g.owner}/${g.repo}/${encodeURIComponent(ref)}/${b.path.split("/").map(encodeURIComponent).join("/")}`;
+      const r = await fetch(u, token ? { headers: { Accept: "application/vnd.github.raw+json", ...auth } } : {});
       if (!r.ok) throw new Error(`GET ${u}: ${r.status}`);
       out["/" + b.path.slice(prefix.length)] = decode(new Uint8Array(await r.arrayBuffer()));
       onProgress?.(++done, blobs.length);
