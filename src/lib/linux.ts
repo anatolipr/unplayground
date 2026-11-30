@@ -4,7 +4,7 @@
 // this module, so pages that only transform or bundle never download it.
 import type * as Unkernel from "unkernel/web";
 import type { Files } from "../bundler-core";
-import { ENABLE_COMMUNITY, INSTALL_NODE_WRAPPER, NODE_WRAPPER } from "../guest-scripts";
+import { ENABLE_COMMUNITY, INSTALL_NODE_WRAPPER, NODE_WRAPPER, packageRoutes, USE_HTTP_SOURCES } from "../guest-scripts";
 import { Events, type EventListener, type TerminalLike } from "./events";
 
 const BASE = import.meta.url.replace(/[^/]*$/, "");
@@ -13,9 +13,13 @@ export type LinuxOptions = {
   /** The project, mounted at /work (absolute paths to text or bytes). */
   files?: Files;
   /**
-   * A Wisp proxy (wss://… or ws://localhost:…) for the VM's network. npm and
-   * apk need one; without it the VM has no network. See README: "Network".
+   * npm works without any proxy: the page fetches registry.npmjs.org for the
+   * VM (it sends CORS headers). Alpine's packages (to install Node once)
+   * come from `mirror`, an Alpine mirror with CORS. Default: /mirror on the
+   * origin this module is served from (playground.scaffoldify.com has one).
    */
+  mirror?: string;
+  /** Optional Wisp proxy (wss://…) for everything else: git dependencies, other registries, curl. */
   wisp?: string;
   /** Command output as text (stdout and stderr together). For more, use onEvent. */
   onOutput?: (text: string) => void;
@@ -118,7 +122,7 @@ export async function createLinux(opts: LinuxOptions = {}): Promise<LinuxSession
     vm = await uk.createKernel({
       worker,
       distro: opts.distroUrl ?? BASE + "distros/alpine.erofs",
-      net: opts.wisp ? { kind: "net", backend: { kind: "wisp", servers: opts.wisp } } : undefined,
+      net: { kind: "net", backend: { kind: "wisp", servers: opts.wisp ? [opts.wisp] : [], routes: packageRoutes(opts.mirror ?? new URL("/mirror", BASE).href) } },
       mounts: { "/work": fs },
       disks: opts.persist ? [{ kind: "data", template: "bundled", name: "unplayground" }] : undefined,
       memoryMiB: opts.memoryMiB,
@@ -131,12 +135,14 @@ export async function createLinux(opts: LinuxOptions = {}): Promise<LinuxSession
     throw e;
   }
   await vm.exec("true");
-  await vm.exec("sh", ["-c", INSTALL_NODE_WRAPPER], { user: "root", input: NODE_WRAPPER });
+  await vm.exec("sh", ["-c", `${INSTALL_NODE_WRAPPER} && ${USE_HTTP_SOURCES}`], { user: "root", input: NODE_WRAPPER });
   if (opts.persist) {
-    // node_modules on the VM's persistent disk, not in the page's memory.
+    // node_modules on the VM's persistent disk, bind-mounted (npm replaces a symlink).
     const id = (opts.projectId ?? "default").replace(/[^\w.-]/g, "_");
     const nm = `/home/user/.cache/unplayground/${id}/node_modules`;
-    await vm.exec("sh", ["-c", `mkdir -p ${nm} && rm -rf /work/node_modules && ln -sfn ${nm} /work/node_modules`]);
+    fs.rm("/node_modules", { recursive: true, force: true });
+    fs.mkdirp("/node_modules");
+    await vm.exec("sh", ["-c", `mkdir -p ${nm} && chown -R user:user /home/user/.cache/unplayground && mount --bind ${nm} /work/node_modules`], { user: "root" });
   }
   const bootMs = performance.now() - t0;
   fs.onChange((c) => events.emit({ type: "file", change: c.type, path: c.path, to: c.to }));

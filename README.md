@@ -2,6 +2,8 @@
 
 A browser IDE prototype backed by [unkernel](https://github.com/pithings/unkernel), a Linux kernel compiled to WebAssembly.
 
+**Hosted at https://playground.scaffoldify.com/**: Cloudflare Pages, deployed with `./deploy.sh`. See "Hosting".
+
 A browser IDE for a small Vite + Lit + TypeScript project, with two build paths:
 
 1. **Fast path (in the page).** esbuild-wasm, in a Web Worker, bundles `src/main.ts`. Bare imports come from `https://esm.sh/`. A TypeScript LanguageService in a second worker shows diagnostics in the editor.
@@ -22,7 +24,7 @@ npm run dev          # http://localhost:5173/
 
 `npm run dev` first runs `scripts/fetch-distro.ts`. That script downloads the Alpine image once (about 4 MB, from the unkernel GitHub release) and copies it to `public/distros/alpine.erofs`. The browser reads it with range requests.
 
-Without a network, **Boot Linux** still gives a shell, but the npm buttons stay disabled. For the network, start the local proxy in a second terminal:
+Linux boots by itself when the page opens. A project with a `package.json` and no cached `node_modules` gets `npm install` once (see "Projects and caching"). npm and Alpine's packages need no proxy: the page fetches `registry.npmjs.org` for the VM, and Alpine's packages come through `/mirror/` (a Vite middleware in dev, a Pages Function when hosted). For other hosts (git dependencies, other registries), start the optional local proxy in a second terminal:
 
 ```sh
 npm run wisp                                   # ws://localhost:8090/
@@ -41,13 +43,43 @@ The IDE follows the OS light or dark setting (editor: One Dark or the default li
 | **npm install** | Installs `nodejs` and `npm` with apk on first use, then runs `npm install` in `/work`. Output streams to the build log. |
 | **npm run build** | Runs `vite build` in the guest. The guest writes `dist/` and the file tree shows it. The preview reloads. |
 | **vite dev** | Runs `vite dev` in the guest (it runs `npm install` first if `node_modules/vite` is missing). The preview then comes from the guest's dev server, with HMR: CSS is swapped in place (about 0.2 s), and modules without an HMR boundary, such as Lit elements, get the full reload Vite asks for (about 1 s). |
-| **Network** | The VM's internet access: on, off, or "proxy not running". Opens the network dialog. |
+| **Network** | npm and Alpine work out of the box ("Network: npm"). The dialog adds an optional Wisp proxy for other hosts. |
+| **Project name** (toolbar) | Recent projects, new project, GitHub, zip. |
 | **⌕** or Shift Shift | Command palette: every command, and every file to open, with fuzzy search. Recent commands come first. |
 | **?** or F1 | Help, with topics. Small **?** buttons in dialogs open the matching topic, and toolbar buttons have tooltips. |
 | **Project…** | A dialog with three parts. **New project** is a wizard: template, name, strict TS, and an option to make the generated app register its own MCP tools. **Public GitHub repository** takes `owner/repo`, `owner/repo#branch`, or a `github.com/…/tree/REF/sub/dir` URL. **Zip file** imports an uploaded zip; you can also drop one onto the IDE. Each of them replaces the project. |
 | **MCP: off** | Loads js-bridge-mcp's client from `http://localhost:8766` (`?mcp=URL` changes it, and the `?mcp` parameter also connects on load), registers the IDE's tools, and connects as `unkernel-ide`. |
 
 Both build paths write to the same `dist/`, so the preview shows whichever build ran last. `node_modules/` stays in the guest. It is never copied back into the project.
+
+## Projects and caching
+
+- Each project has an id and its own address: `?p=starter`, `?p=new-my-app-x1y2`, `?p=gh-owner-repo-…`, `?p=zip-name`. Its files are saved under that id (OPFS `projects/<id>.json`, or IndexedDB).
+- The same GitHub repository (and folder and ref) or zip name always gets the same id. Importing it again reuses its cache.
+- **The VM has a persistent disk** (unkernel's data disk in IndexedDB, 8 GiB sparse). It keeps:
+  - the root file system's changes, such as Node installed by apk;
+  - npm's cache;
+  - each project's `node_modules`, under `/home/user/.cache/unplayground/<id>/node_modules`. The IDE bind-mounts it on `/work/node_modules`; npm replaces a symlink.
+- Only one tab holds the disk (Web Locks). A second tab runs on an in-memory copy, and the log says so.
+- Measured on Cloudflare (Chrome): a first visit to the starter takes 84 s (`npm install` 81 s). A reload is ready in **2.4 s** with `node_modules` cached. A second project installs its own `node_modules`, and switching back is cached again.
+- **Recent projects** are listed under the project name in the toolbar, and in the palette ("Open project: …"). Removing one deletes its files and its cached `node_modules`.
+- Auto-boot and auto-install can be turned off in the palette.
+
+## Hosting
+
+`./deploy.sh` builds the IDE (`dist/`) and the library (`dist-lib/`, copied to `dist/lib/<version>/`). It deploys both, with `functions/`, to the Cloudflare Pages project `unplayground` (custom domain `playground.scaffoldify.com`).
+
+| Path | What |
+|---|---|
+| `/` | The IDE. `_headers` sets COOP/COEP and `Service-Worker-Allowed`. |
+| `/lib/<version>/unplayground.js` | The library, with CORS, so other sites can import it. |
+| `/mirror/alpine/…` | `functions/mirror/[[path]].ts`: Alpine's packages, with CORS and edge caching. Only Alpine package paths are served. |
+| `/distros/*.erofs`, `/lib/<v>/distros/*.erofs` | Pages Functions that answer Range requests (Pages' static files do not), from `server/image-range.ts`. |
+| `/github/config`, `/github/device/{code,token}` | The GitHub device-flow relay. Set `GITHUB_CLIENT_ID` in the Pages project's settings to turn on "Sign in with GitHub". |
+
+No Wisp proxy runs in the cloud. npm and Alpine don't need one, and a Worker cannot open TCP connections to hosts behind Cloudflare, such as `registry.npmjs.org`.
+
+Test the production build locally with `npx wrangler pages dev dist --port 8788` (functions included), then `IDE_URL=http://localhost:8788/ node spike/smoke.ts --linux`.
 
 ## The library: unplayground.js for a CDN
 

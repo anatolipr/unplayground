@@ -24,6 +24,14 @@ const browser = process.argv.includes("--browser") && which !== "chrome"
   : await chromium.launch({ channel: "chrome", headless: true });
 console.log(`browser: ${which} ${browser.version()}`);
 const page = await browser.newPage();
+// Each run starts clean: no saved projects; auto npm install only where a step wants it.
+await page.addInitScript(() => {
+  if (!sessionStorage.getItem("smoke-init")) {
+    sessionStorage.setItem("smoke-init", "1");
+    localStorage.clear();
+    localStorage.setItem("unkernel-ide.autoinstall", "off");
+  }
+});
 page.on("console", (m) => { if (m.type() === "error" || m.type() === "warning") console.log(`[console.${m.type()}]`, m.text().slice(0, 300)); });
 page.on("response", (r) => { if (r.status() >= 400) console.log("[http]", r.status(), r.url()); });
 page.on("pageerror", (e) => console.log("[pageerror]", e.message));
@@ -132,8 +140,7 @@ if (ui) {
 }
 
 if (linux) {
-  await step("boot linux", async () => {
-    await page.click("text=Boot Linux");
+  await step("boot linux (automatic)", async () => {
     await waitLog(/Linux up in/, 60_000);
     console.log("    ", (await log()).match(/Linux up in.*/)?.[0]);
   });
@@ -166,16 +173,16 @@ if (npm) {
 if (projects) {
   for (const template of ["lit-ts", "vanilla-ts", "lit-js"]) {
     await step(`wizard ${template}`, async () => {
-      await ide("newProject", { template, name: `Smoke ${template}`, mcp: true });
-      await waitLog(new RegExp(`project: new ${template}[\\s\\S]*esbuild \\S+: \\d+ files`));
+      await Promise.all([page.waitForURL(new RegExp(`[?&]p=new-smoke-${template}-`)), ide("newProject", { template, name: `Smoke ${template}`, mcp: true })]);
+      await page.waitForFunction(() => (window as any).ide && /esbuild \S+: \d+ files/.test(document.querySelector("#log")?.textContent ?? ""), null, { timeout: 30_000 });
       await previewHas(`Smoke ${template}`);
       console.log("    ", (await ide<string>("previewText")).replace(/\n/g, " | "));
     });
   }
   await step("github import (subdirectory)", async () => {
-    const n = await ide<number>("importProject", "https://github.com/vitejs/vite/tree/main/packages/create-vite/template-lit-ts");
+    const [, n] = await Promise.all([page.waitForURL(/[?&]p=gh-/), ide<number>("importProject", "https://github.com/vitejs/vite/tree/main/packages/create-vite/template-lit-ts")]);
+    await page.waitForFunction(() => (window as any).ide && /esbuild \S+: \d+ files/.test(document.querySelector("#log")?.textContent ?? ""), null, { timeout: 30_000 });
     console.log(`     ${n} files:`, await page.evaluate(() => (window as any).ide.project.paths().join(" ")));
-    await page.waitForFunction(() => /esbuild \S+: \d+ files/.test(document.querySelector("#log")!.textContent!.split("project: github").pop() ?? ""), null, { timeout: 30_000 });
     await previewHas("save to test", 20_000);
     console.log("     preview:", (await ide<string>("previewText")).replace(/\n/g, " | ").slice(0, 200));
   });
@@ -187,9 +194,9 @@ if (projects) {
       "zipped-app/node_modules/x/index.js": strToU8("skip me"),
     });
     writeFileSync("spike/smoke.zip", zip);
-    await page.click("text=Project…");
-    page.once("dialog", (d) => d.accept());
-    await page.setInputFiles('.dialog input[type=file]', "spike/smoke.zip");
+    await page.click("header .project-name");
+    await Promise.all([page.waitForURL(/[?&]p=zip-/), page.setInputFiles('.dialog input[type=file]', "spike/smoke.zip")]);
+    await page.waitForFunction(() => !!(window as any).ide, null, { timeout: 30_000 });
     await previewHas("from a zip");
     const paths = await page.evaluate(() => (window as any).ide.project.paths());
     if (paths.some((p: string) => p.includes("node_modules"))) throw new Error("node_modules was imported");
@@ -198,7 +205,8 @@ if (projects) {
 }
 if (dev) {
   await step("vite dev in guest", async () => {
-    await ide("newProject", { template: "lit-ts", name: "Dev Smoke" });
+    await Promise.all([page.waitForURL(/[?&]p=new-dev-smoke/), ide("newProject", { template: "lit-ts", name: "Dev Smoke" })]);
+    await page.waitForFunction(() => (window as any).ide && /Linux up in/.test(document.querySelector("#log")?.textContent ?? ""), null, { timeout: 60_000 });
     const t0 = Date.now();
     await ide("startDevServer");
     console.log(`     started in ${Date.now() - t0} ms (incl. npm install)`);

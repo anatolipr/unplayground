@@ -199,3 +199,9 @@ table.keys td { padding: 4px 12px 4px 0; }
 .dialog > div.row:first-child { padding-top: 0; }
 .node .twisty { flex: 0 0 14px; }
 .pane-title button { min-width: 26px; }
+.recent { display: grid; gap: 2px; max-height: 200px; overflow: auto; }
+.recent-item { display: flex; align-items: center; gap: 10px; padding: 3px 6px; border-radius: 4px; }
+.recent-item.on { background: var(--active); }
+.recent-item .x2 { padding: 0 6px; border: 0; background: none; color: var(--dim); }
+button.link { border: 0; background: none; padding: 0; color: var(--accent); font-weight: 600; }
+header .project-name { font-weight: 600; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

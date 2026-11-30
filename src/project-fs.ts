@@ -5,10 +5,12 @@
 export type FileData = string | Uint8Array;
 export type FsEvent = { type: "write" | "delete"; path: string; origin: string; created?: boolean };
 
-const OPFS_FILE = "project.json";
-
 export class ProjectFs extends EventTarget {
   readonly files = new Map<string, FileData>();
+  /** Saved as projects/<id>.json in OPFS (or IndexedDB). The starter also reads the old single project.json. */
+  constructor(readonly id = "starter") {
+    super();
+  }
   #saveTimer: ReturnType<typeof setTimeout> | undefined;
 
   read(path: string): FileData | undefined {
@@ -91,25 +93,28 @@ export class ProjectFs extends EventTarget {
     for (const [p, d] of this.files) out[p] = typeof d === "string" ? { t: d } : { b: toBase64(d) };
     const text = JSON.stringify(out);
     try {
-      const dir = await navigator.storage.getDirectory();
-      const fh = await dir.getFileHandle(OPFS_FILE, { create: true });
+      const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle("projects", { create: true });
+      const fh = await dir.getFileHandle(`${this.id}.json`, { create: true });
       const w = await fh.createWritable();
       await w.write(text);
       await w.close();
     } catch {
-      await idb("readwrite", (s) => s.put(text, OPFS_FILE)).catch((e) => console.warn("project not saved:", e));
+      await idb("readwrite", (s) => s.put(text, `projects/${this.id}`)).catch((e) => console.warn("project not saved:", e));
     }
   }
 
   /** Load the saved project; false if there is none. */
   async load(): Promise<boolean> {
     let text: string | undefined;
+    const root = await navigator.storage.getDirectory().catch(() => undefined);
     try {
-      const dir = await navigator.storage.getDirectory();
-      text = await (await (await dir.getFileHandle(OPFS_FILE)).getFile()).text();
+      const dir = await root!.getDirectoryHandle("projects");
+      text = await (await (await dir.getFileHandle(`${this.id}.json`)).getFile()).text();
     } catch {
-      text = await idb<string | undefined>("readonly", (s) => s.get(OPFS_FILE)).catch(() => undefined);
+      text = await idb<string | undefined>("readonly", (s) => s.get(`projects/${this.id}`)).catch(() => undefined);
     }
+    // Before projects had ids, there was one project.json.
+    if (!text && this.id === "starter") text = await root?.getFileHandle("project.json").then((h) => h.getFile()).then((f) => f.text()).catch(() => undefined);
     if (!text) return false;
     try {
       const json = JSON.parse(text) as Record<string, { t?: string; b?: string }>;
@@ -118,6 +123,13 @@ export class ProjectFs extends EventTarget {
       return false;
     }
     return this.files.size > 0;
+  }
+
+  /** Delete a saved project's files. */
+  static async remove(id: string) {
+    const root = await navigator.storage.getDirectory().catch(() => undefined);
+    await root?.getDirectoryHandle("projects").then((d) => d.removeEntry(`${id}.json`)).catch(() => {});
+    await idb("readwrite", (s) => s.delete(`projects/${id}`)).catch(() => {});
   }
 
   async reset(seed: Record<string, FileData>) {

@@ -3,7 +3,7 @@
 //   node spike/lib-test.ts [--linux] [--browser firefox|webkit]
 import { chromium, firefox, webkit } from "playwright";
 
-const CDN = "http://localhost:5280/unplayground.js";
+const CDN = process.env.LIB_URL ?? "http://localhost:5280/unplayground.js";
 const APP = "http://localhost:5281/index.html";
 const which = process.argv.includes("--browser") ? process.argv[process.argv.indexOf("--browser") + 1] : "chrome";
 const b = which === "firefox" ? await firefox.launch() : which === "webkit" ? await webkit.launch() : await chromium.launch({ channel: "chrome" });
@@ -65,7 +65,7 @@ if (process.argv.includes("--linux")) {
     const up = await import(CDN);
     const t0 = performance.now();
     const linux = await up.createLinux({
-      wisp: "ws://localhost:8090/",
+      // No wisp: npm goes through the built-in routes, Alpine through the module origin's /mirror.
       log: () => {},
       onOutput: (t: string) => t.trim() && console.log(t.trim().split("\n").pop()),
       files: {

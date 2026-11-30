@@ -29,3 +29,29 @@ exec "/usr/bin/\$name" "\$@"
 /** Installs NODE_WRAPPER as /usr/local/bin/{node,npm,npx} (stdin: NODE_WRAPPER). Run as root. */
 export const INSTALL_NODE_WRAPPER =
   "cat > /usr/local/bin/node && chmod 755 /usr/local/bin/node && ln -sf node /usr/local/bin/npm && ln -sf node /usr/local/bin/npx";
+
+/**
+ * Plain-HTTP package sources, so the IDE can answer the guest's requests
+ * itself (unkernel's net "routes": the page fetch()es them) and no proxy
+ * server is needed. registry.npmjs.org sends CORS headers, so the page
+ * fetches it directly. Alpine's mirror does not, so it goes through a
+ * same-origin /mirror/ function. npm rewrites tarball URLs to the
+ * configured registry (replace-registry-host), and package-lock.json keeps
+ * the usual https:// URLs. Run as root.
+ */
+export const USE_HTTP_SOURCES = [
+  "sed -i 's#^https://dl-cdn.alpinelinux.org#http://dl-cdn.alpinelinux.org#' /etc/apk/repositories",
+  "printf 'registry=http://registry.npmjs.org/\\n' > /etc/npmrc",
+  "mkdir -p /usr/etc && cp /etc/npmrc /usr/etc/npmrc",
+].join(" && ");
+
+/** unkernel net routes for USE_HTTP_SOURCES; `mirror` is the same-origin base for dl-cdn.alpinelinux.org. */
+export function packageRoutes(mirror: string): Record<string, string> {
+  return {
+    "registry.npmjs.org": "https://registry.npmjs.org",
+    "dl-cdn.alpinelinux.org": mirror.replace(/\/+$/, ""),
+  };
+}
+
+/** The paths the /mirror/ function may fetch from dl-cdn.alpinelinux.org. */
+export const MIRROR_ALLOWED = /^\/alpine\/(v\d+\.\d+|edge)\/(main|community)\/(aarch64|noarch)\/[\w.+~-]+$/;

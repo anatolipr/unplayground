@@ -6,14 +6,14 @@
 |---|---|---|---|
 | `transform(code, opts)` | One file: TypeScript, JSX or modern JS in, plain JS out. Imports stay exactly as written. | 1–20 ms | `esbuild.wasm`, about 3.8 MB compressed |
 | `bundle({ files })` | A whole project (a file map) in, a `dist/` file map out, like `vite build` without plugins. npm packages come from esm.sh. | 50–500 ms | the same |
-| `createLinux({ files, wisp })` | A real Alpine Linux VM in the page ([unkernel](https://github.com/pithings/unkernel)) that runs the real `npm install` and `npm run build`. | boot under 1 s; npm install about 80 s | unkernel, about 5 MB compressed, plus a 4 MB Alpine image |
+| `createLinux({ files })` | A real Alpine Linux VM in the page ([unkernel](https://github.com/pithings/unkernel)) that runs the real `npm install` and `npm run build`. No proxy is needed for npm. | boot under 1 s; npm install about 70 s (about 1 s when cached with `persist`) | unkernel, about 5 MB compressed, plus a 4 MB Alpine image |
 
 The module only computes files. It never reads or writes your database, and it never uploads anything. You pass file contents in, and you get file contents back.
 
 ## Load it
 
 ```js
-const UP = "https://YOUR-CDN/unplayground/0.1.0/unplayground.js";
+const UP = "https://playground.scaffoldify.com/lib/0.1.0/unplayground.js";   // or your own copy
 const { transform, bundle, createLinux, init } = await import(UP);
 ```
 
@@ -107,12 +107,13 @@ await linux.run("npx --yes cowsay hi");      // any npm CLI (needs the network)
 
 ### Real npm for real Vite projects
 
-Use it when `bundle()` is not enough: the project uses Vite plugins, needs packages that esm.sh cannot serve, or needs other npm scripts. It needs a **Wisp proxy** for its network (see below).
+Use it when `bundle()` is not enough: the project uses Vite plugins, needs packages that esm.sh cannot serve, or needs other npm scripts. npm works without any proxy (see "Network" below).
 
 ```js
 const linux = await createLinux({
   files,                                     // the same kind of file map, mounted at /work
-  wisp: "wss://your-wisp-proxy.example/",    // without it, the VM has no network and npm cannot install
+  // mirror: "https://playground.scaffoldify.com/mirror",  // default: /mirror on the module's origin
+  // wisp: "wss://…",                         // optional: only for git deps, other registries, curl
   onOutput: (text) => console.log(text),     // npm's output as it runs
 });
 const install = await linux.npmInstall();    // { exitCode, output }: about 80 s the first time
@@ -142,9 +143,11 @@ await linux.close();
 - It needs a browser with **JSPI**: Chrome or Edge 137+, Firefox 153+, Safari 26.5+. On other browsers, `createLinux()` throws and says what is missing.
 - The kernel runs in a Web Worker only when the page is cross-origin isolated *and* the module is same-origin. Otherwise it runs on the page's thread, which works but can make the page less responsive during `npm install`. Pass `worker: false` to force that.
 
-### Network: the Wisp proxy
+### Network
 
-A web page cannot open TCP connections, so the VM's traffic goes through a [Wisp](https://github.com/MercuryWorkshop/wisp-protocol) proxy, a WebSocket server. Use a public one you trust, or run the small one in the unplayground repository: `npm run wisp` gives `ws://localhost:8090/`. That one only lets the VM reach `registry.npmjs.org`, `github.com` and `dl-cdn.alpinelinux.org`. If you host a proxy, restrict its outbound hosts the same way: anyone who can reach the proxy can use it.
+- **npm needs no proxy.** The VM's npm is set to `http://registry.npmjs.org/`, and the page answers those requests itself with `fetch()`, because the registry sends CORS headers. `package-lock.json` still records the usual `https://` URLs.
+- **Alpine's packages** (used once, to install Node) come from `mirror`. By default that is `/mirror` on the origin that serves `unplayground.js`. The hosted copy at `playground.scaffoldify.com` has one: a Cloudflare Pages Function that serves only Alpine's package paths, with CORS and edge caching. To host your own, deploy `functions/mirror/[[path]].ts` from the repository, or pass `mirror`.
+- **Anything else** (git dependencies from GitHub, other registries, `curl` to any site) needs a [Wisp](https://github.com/MercuryWorkshop/wisp-protocol) proxy, a WebSocket server: pass `wisp`. The repository's `npm run wisp` gives `ws://localhost:8090/`, which only lets the VM reach `registry.npmjs.org`, `github.com` and `dl-cdn.alpinelinux.org`. If you host a proxy, restrict its outbound hosts the same way: anyone who can reach the proxy can use it.
 
 ## Showing what it is doing: events, logs, a terminal
 
@@ -213,7 +216,8 @@ const r = await linux.npmInstall("", { signal: ctrl.signal });   // r.aborted ==
 | A relative import missing from the file map | `not found in project: /src/x` in `messages`. |
 | A package that does not exist on esm.sh | `GET https://esm.sh/…: 404` in `messages`. |
 | The CDN without CORS | `init()` rejects (the wasm fetch fails). |
-| `createLinux()` with no `wisp` | The VM boots. `npmInstall()` fails with a message about the network. |
+| `createLinux()` with no `wisp` | npm and apk work (through the routes and the mirror). Other hosts fail to connect. |
+| The mirror is unreachable | `ensureNode()` fails: "apk add nodejs npm failed". |
 
 ## TypeScript
 

@@ -10,10 +10,12 @@ import { Editor } from "./editor";
 import { deviceFlowAvailable, getToken, relayUrl, setToken, signInWithDeviceFlow, whoAmI, type DeviceCode } from "./github-auth";
 import { findEntry, importGitHub, importZip } from "./importers";
 import { DEFAULT_WISP, probeWisp, resolveWisp, saveWisp } from "./network";
+import { forgetProject, getProject, listProjects, openProject, projectIdFor, saveProjectMeta, type ProjectSource } from "./projects";
+import { ProjectFs as ProjectStore } from "./project-fs";
 import { baseName, checkName, copyName, dirName, downloadFile, downloadZip, joinName, pickFiles, readUpload } from "./file-ops";
 import { helpLink, MOD, showHelp } from "./ui/help";
 import { askText, confirmDialog, onShiftShift, showContextMenu, showPalette, type MenuItem, type PaletteItem } from "./ui/overlays";
-import { Linux } from "./linux";
+import { Linux, nodeModulesDir } from "./linux";
 import { connectMcp, MCP_HOST, type IdeApi } from "./mcp";
 import { deepText, type PreviewSource } from "./preview";
 import type { FileData, ProjectFs } from "./project-fs";
@@ -43,6 +45,10 @@ const TERM_THEMES = {
 };
 /** A hover tooltip that also works on disabled buttons. */
 const tip = (text: string, content: unknown, side: "" | "left" = "") => html`<span class="tip ${side}" data-tip=${text}>${content}</span>`;
+
+/** On/off settings, kept in localStorage; on by default. */
+const setting = (name: "autoboot" | "autoinstall") => localStorage.getItem(`unkernel-ide.${name}`) !== "off";
+const toggleSetting = (name: "autoboot" | "autoinstall") => localStorage.setItem(`unkernel-ide.${name}`, setting(name) ? "off" : "on");
 
 const termTheme = () => (darkScheme.matches ? TERM_THEMES.dark : TERM_THEMES.light);
 const NOT_SOURCE = /^\/(dist|node_modules)\//;
@@ -172,10 +178,10 @@ export class IdeApp extends LitElement implements IdeApi {
       this.#fit.fit();
       this.#pty?.resize(this.#term.cols, this.#term.rows);
     }).observe(this.querySelector("#term")!);
-    this.#term.writeln("Click \x1b[1mBoot Linux\x1b[0m for a shell (Alpine on unkernel). The project is at /work.");
+    this.#term.writeln("Starting Linux (Alpine on unkernel). The project is at /work…");
     this.#term.onData((d) => void this.#pty?.write(d));
     this.#openDefault();
-    void this.bundleFast();
+    void this.bundleFast().then(() => this.#autoStart());
     if (new URLSearchParams(location.search).has("mcp")) void this.toggleMcp();
     void whoAmI().then((u) => (this.ghUser = u?.login), () => setToken(undefined));
     void this.#initNetwork();
@@ -443,6 +449,10 @@ export class IdeApp extends LitElement implements IdeApi {
       cmd("terminal", "Focus terminal", () => this.#term.focus()),
       cmd("clear-log", "Clear build log", () => (this.querySelector("#log")!.textContent = "")),
       cmd("collapse", "Collapse all folders", () => this.#setCollapsed(true)),
+      cmd("autoboot", `Auto-boot Linux on page load: ${setting("autoboot") ? "on" : "off"}`, () => toggleSetting("autoboot"), "toggle"),
+      cmd("autoinstall", `Auto npm install for new projects: ${setting("autoinstall") ? "on" : "off"}`, () => toggleSetting("autoinstall"), "toggle"),
+      cmd("projects", "Switch project…", () => (this.dialog = true)),
+      ...listProjects().filter((p) => p.id !== this.project.id).map((p) => cmd("open:" + p.id, `Open project: ${p.title}`, () => this.switchProject(p.id), p.source)),
       cmd("help", "Help", () => showHelp(), "F1"),
       cmd("keys", "Keyboard shortcuts", () => showHelp("keys")),
       ...this.paths
@@ -464,18 +474,39 @@ export class IdeApp extends LitElement implements IdeApi {
     f.src = "/preview/" + distPath.slice("/dist/".length);
   }
 
-  /** Replace the whole project (import, wizard, reset). */
-  async replaceProject(files: Record<string, FileData>, label: string): Promise<number> {
-    if (this.devState !== "off") await this.stopDevServer();
-    this.#linux?.mem.rm("/node_modules", { recursive: true, force: true });
-    await this.project.reset(files);
-    this.current = undefined;
-    this.paths = this.project.paths();
-    this.log(`✓ project: ${label} (${Object.keys(files).length} files)`);
-    this.#openDefault();
-    this.#scheduleDiagnostics(0);
-    void this.bundleFast();
+  /**
+   * Open files as a project of their own (wizard, GitHub, zip): saved under
+   * a project id, then the page switches to it. The same GitHub repo or zip
+   * name gets the same id, so its Linux cache (node_modules) is reused.
+   */
+  async replaceProject(files: Record<string, FileData>, meta: { source: ProjectSource; detail?: string; title: string }): Promise<number> {
+    const id = projectIdFor(meta.source, meta.detail ?? meta.title);
+    const store = new ProjectStore(id);
+    for (const [p, d] of Object.entries(files)) store.files.set(p, d);
+    await store.save();
+    saveProjectMeta({ id, title: meta.title, source: meta.source, detail: meta.detail });
+    this.log(`✓ project ${meta.title}: ${Object.keys(files).length} files; opening it…`);
+    await this.#linux?.sync();
+    // Let an MCP call answer before the page switches.
+    setTimeout(() => openProject(id), 300);
     return Object.keys(files).length;
+  }
+
+  /** Switch to a saved project (from the recent list). */
+  async switchProject(id: string) {
+    if (id === this.project.id) return void (this.dialog = false);
+    await this.#linux?.sync();
+    openProject(id);
+  }
+
+  async forgetProjectById(id: string) {
+    const meta = getProject(id);
+    const ok = await confirmDialog({ title: "Remove project", message: `Remove "${meta?.title ?? id}" from this browser: its files and its cached node_modules?`, ok: "Remove", danger: true });
+    if (!ok) return;
+    await ProjectStore.remove(id);
+    forgetProject(id);
+    await this.#linux?.run(`rm -rf "${dirName(nodeModulesDir(id))}"`, () => {}).catch(() => {});
+    this.requestUpdate();
   }
 
   // --- fast path -----------------------------------------------------------------
@@ -545,6 +576,17 @@ export class IdeApp extends LitElement implements IdeApi {
 
   // --- Linux path ------------------------------------------------------------------
 
+  /** Like StackBlitz: Linux boots by itself, and a project with package.json and no cached node_modules gets npm install. */
+  async #autoStart() {
+    if (!setting("autoboot")) return this.#term.writeln("Auto-boot is off: click \x1b[1mBoot Linux\x1b[0m (Shift Shift, \"Auto-boot\" turns it on).");
+    await this.bootLinux().catch(() => {});
+    const linux = this.#linux;
+    if (!linux || !setting("autoinstall") || this.project.read("/package.json") === undefined) return;
+    if (await linux.hasNodeModules()) return this.log("✓ node_modules: cached in this browser for this project");
+    this.log("package.json and no node_modules yet: running npm install (once per project; it is kept in this browser)");
+    await this.npm("install").catch((e) => this.log(String(e)));
+  }
+
   bootLinux(): Promise<void> {
     this.#booting ??= this.#boot();
     return this.#booting;
@@ -556,7 +598,7 @@ export class IdeApp extends LitElement implements IdeApi {
     this.#term.clear();
     await this.#netReady;
     this.#bootedWisp = this.wisp;
-    const linux = new Linux({ project: this.project, wisp: this.wisp, log: (m) => this.log(m) });
+    const linux = new Linux({ project: this.project, projectId: this.project.id, wisp: this.wisp, log: (m) => this.log(m) });
     try {
       await linux.boot((stage) => (this.statusText = `booting: ${stage}`));
     } catch (e) {
@@ -569,7 +611,7 @@ export class IdeApp extends LitElement implements IdeApi {
     this.#linux = linux;
     this.linuxState = "ready";
     this.statusText = `Linux up in ${(linux.bootMs / 1000).toFixed(2)} s (${crossOriginIsolated ? "worker" : "inline"})`;
-    this.log(`✓ ${this.statusText}${this.wisp ? `, network via ${this.wisp}` : ", no network (see the Network button)"}`);
+    this.log(`✓ ${this.statusText}; disk ${linux.persistent ? "kept in this browser" : "in memory only (another tab has the saved disk)"}${this.wisp ? `; extra network via ${this.wisp}` : ""}`);
     void linux.vm.exited.then((x) => this.log(`kernel exited: ${x.kind} ${x.code}`));
     await this.#startShell();
   }
@@ -614,6 +656,8 @@ export class IdeApp extends LitElement implements IdeApi {
         out(`$ ${cmd}\n`);
         code = await linux.run(cmd, out);
       }
+      // Write the VM's disk (node_modules, npm's cache) through to IndexedDB now.
+      await linux.sync();
       this.log(`${code === 0 ? "✓" : "✗"} npm ${script}: exit ${code} in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
       if (code === 0 && script === "build" && this.devState === "off") void this.reloadPreview();
       return code;
@@ -714,7 +758,8 @@ export class IdeApp extends LitElement implements IdeApi {
     this.busyMsg = `Importing ${source}…`;
     try {
       const files = await importGitHub(source, (d, n) => (this.busyMsg = `Importing ${source}: ${d}/${n}`), getToken());
-      return await this.replaceProject(files, `github ${source}`);
+      const g = source.replace(/^https?:\/\/github\.com\//, "").replace(/\.git$/, "");
+      return await this.replaceProject(files, { source: "github", detail: g, title: g });
     } finally {
       this.busyMsg = "";
     }
@@ -723,13 +768,13 @@ export class IdeApp extends LitElement implements IdeApi {
   async newProject(o: { template: string; name: string; mcp?: boolean; strict?: boolean }): Promise<number> {
     if (!TEMPLATES.some((t) => t.id === o.template)) throw new Error(`unknown template: ${o.template}`);
     const files = generate({ template: o.template as TemplateId, name: o.name || "my-app", mcp: !!o.mcp, strict: o.strict ?? true });
-    return this.replaceProject(files, `new ${o.template} "${o.name}"`);
+    return this.replaceProject(files, { source: "new", detail: o.name || "my-app", title: o.name || "my-app" });
   }
 
   async #importZipFile(f: File) {
     this.busyMsg = `Unzipping ${f.name}…`;
     try {
-      await this.replaceProject(importZip(new Uint8Array(await f.arrayBuffer())), `zip ${f.name}`);
+      await this.replaceProject(importZip(new Uint8Array(await f.arrayBuffer())), { source: "zip", detail: f.name.replace(/\.zip$/i, ""), title: f.name.replace(/\.zip$/i, "") });
       this.dialog = false;
     } catch (e) {
       await confirmDialog({ title: "Import failed", message: (e as Error).message, ok: "OK" });
@@ -741,7 +786,6 @@ export class IdeApp extends LitElement implements IdeApi {
   async #onWizard(e: SubmitEvent) {
     e.preventDefault();
     const fd = new FormData(e.target as HTMLFormElement);
-    if (!(await confirmDialog({ title: "Create project", message: "Replace the current project with a new one? Download it first (right-click the file area) to keep it.", ok: "Replace" }))) return;
     await this.newProject({
       template: String(fd.get("template")),
       name: String(fd.get("name")),
@@ -754,7 +798,7 @@ export class IdeApp extends LitElement implements IdeApi {
   async #onGitHub(e: SubmitEvent) {
     e.preventDefault();
     const src = String(new FormData(e.target as HTMLFormElement).get("repo")).trim();
-    if (!src || !(await confirmDialog({ title: "Import from GitHub", message: `Replace the current project with ${src}?`, ok: "Replace" }))) return;
+    if (!src) return;
     try {
       await this.importProject(src);
       this.dialog = false;
@@ -830,10 +874,10 @@ export class IdeApp extends LitElement implements IdeApi {
       const r = await resolveWisp();
       this.wisp = r.url;
       this.netState = !r.url ? "off" : r.source === "detected" || (await probeWisp(r.url)) ? "on" : "unreachable";
-      if (r.source === "detected") this.log(`✓ network: found a local proxy at ${r.url}`);
-      if (this.netState === "unreachable") this.log(`⚠ network: the proxy at ${r.url} does not answer (start it with: npm run wisp)`);
+      if (r.source === "detected") this.log(`✓ network: also using the local proxy at ${r.url}`);
+      if (this.netState === "unreachable") this.log(`⚠ network: the extra proxy at ${r.url} does not answer; npm and apk still work`);
     })();
-    void this.#netReady.then(() => deviceFlowAvailable(relayUrl(this.wisp)).then((ok) => (this.ghFlow = ok)));
+    void this.#netReady.then(async () => (this.ghFlow = (await deviceFlowAvailable(location.origin)) || (await deviceFlowAvailable(relayUrl(this.wisp)))));
     return this.#netReady;
   }
 
@@ -874,28 +918,28 @@ export class IdeApp extends LitElement implements IdeApi {
     return html`<div class="backdrop" @click=${(e: Event) => e.target === e.currentTarget && (this.netDialog = false)}>
       <div class="dialog">
         <div class="row"><h2>Network for Linux</h2><span class="spacer"></span>${helpLink("network", "More about the network")}</div>
-        <p>The Linux VM in this page needs a network for <strong>npm install</strong>, <strong>apk add</strong> and the guest's
-          <strong>vite dev</strong>. A browser page cannot open raw network connections, so the VM's traffic goes through a small
-          relay that runs on your computer (a <em>Wisp proxy</em>). It only lets the VM reach the npm registry, GitHub and the
-          Alpine package mirror.</p>
-        <p class="dim">Not needed for editing, <strong>Bundle (fast)</strong>, or the Linux shell itself.</p>
+        <p><strong>npm and Alpine packages work out of the box.</strong> The page answers the VM's requests to the npm registry
+          itself, and Alpine's packages come through this site's <code>/mirror/</code>. You need nothing else for
+          <strong>npm install</strong>, <strong>npm run build</strong> and <strong>vite dev</strong>.</p>
+        <p>For anything else (git dependencies from GitHub, other registries, <code>curl</code> to any site), the VM's traffic needs a
+          relay on your computer: a <em>Wisp proxy</em>. A browser page cannot open raw network connections itself.</p>
         <div>
-          <h3>1. Start the proxy</h3>
+          <h3>Optional: 1. Start the proxy</h3>
           <p>In a terminal, in this project's folder:</p>
           <div class="cmd"><code>npm run wisp</code><button type="button" @click=${() => copy("npm run wisp")}>Copy</button></div>
           <p class="dim">It listens on <code>${DEFAULT_WISP}</code>. The IDE finds it there by itself when the page loads.</p>
         </div>
         <form @submit=${(e: SubmitEvent) => this.#useProxy(e)}>
-          <h3>2. Connect</h3>
+          <h3>Optional: 2. Connect</h3>
           <label>Proxy address <input name="url" .value=${this.wisp ?? DEFAULT_WISP} /></label>
           <div class="row">
             <button type="submit">Test and use</button>
-            ${this.wisp ? html`<button type="button" @click=${() => this.#noProxy()}>Turn network off</button>` : nothing}
+            ${this.wisp ? html`<button type="button" @click=${() => this.#noProxy()}>Stop using the proxy</button>` : nothing}
           </div>
           ${this.netTest ? html`<p>${this.netTest}</p>` : nothing}
         </form>
         ${this.#needsReboot
-          ? html`<p class="hint">Linux is already running with ${this.#bootedWisp ? "another network setting" : "no network"}.
+          ? html`<p class="hint">Linux is already running with ${this.#bootedWisp ? "another proxy setting" : "no proxy"}.
               Reload the page to restart it with the new one (your files are kept).
               <button type="button" @click=${() => location.reload()}>Reload now</button></p>`
           : nothing}
@@ -907,16 +951,20 @@ export class IdeApp extends LitElement implements IdeApi {
   #netLabel() {
     switch (this.netState) {
       case "checking": return "Network: …";
-      case "on": return "Network: on";
-      case "unreachable": return "Network: proxy not running";
-      default: return "Network: off";
+      case "on": return "Network: npm + proxy";
+      case "unreachable": return "Network: npm (proxy down)";
+      default: return "Network: npm";
     }
   }
 
+  /** Put the starter project's files back (its id stays "starter"). */
   async resetProject() {
-    if (!(await confirmDialog({ title: "Reset project", message: "Replace the project with the starter files? Your changes are lost.", ok: "Reset", danger: true }))) return;
-    await this.replaceProject(seed, "starter");
-    this.dialog = false;
+    if (!(await confirmDialog({ title: "Reset the starter project", message: "Replace the starter project's files with the original ones? Its changes are lost.", ok: "Reset", danger: true }))) return;
+    const store = new ProjectStore("starter");
+    for (const [p, d] of Object.entries(seed)) store.files.set(p, d);
+    await store.save();
+    saveProjectMeta({ id: "starter", title: "Starter (Lit + TypeScript)", source: "starter" });
+    this.project.id === "starter" ? location.reload() : openProject("starter");
   }
 
   // --- MCP ------------------------------------------------------------------------------
@@ -982,7 +1030,17 @@ export class IdeApp extends LitElement implements IdeApi {
     if (!this.dialog) return nothing;
     return html`<div class="backdrop" @click=${(e: Event) => e.target === e.currentTarget && (this.dialog = false)}>
       <div class="dialog">
-        <div class="row"><h2>Project</h2><span class="spacer"></span>${helpLink("projects", "More about projects")}</div>
+        <div class="row"><h2>Projects</h2><span class="spacer"></span>${helpLink("projects", "More about projects")}</div>
+        <div>
+          <h3>Recent</h3>
+          <div class="recent">${listProjects().map((p) => html`<div class="recent-item ${p.id === this.project.id ? "on" : ""}">
+            <button class="link" @click=${() => this.switchProject(p.id)}>${p.title}</button>
+            <span class="dim">${p.source}${p.id === this.project.id ? " · open" : ""} · ${new Date(p.opened).toLocaleString()}</span>
+            <span class="spacer"></span>
+            ${p.id === this.project.id ? nothing : html`<button class="x2" data-tip="Remove from this browser" @click=${() => this.forgetProjectById(p.id)}>×</button>`}
+          </div>`)}</div>
+          <p class="dim">Each project keeps its own files and its own node_modules in this browser, so reopening one skips the slow install.</p>
+        </div>
         <form @submit=${(e: SubmitEvent) => this.#onWizard(e)}>
           <h3>New project</h3>
           <label>Template
@@ -1008,21 +1066,19 @@ export class IdeApp extends LitElement implements IdeApi {
           }} />
         </div>
         ${this.busyMsg ? html`<p class="hint">${this.busyMsg}</p>` : nothing}
-        <div class="row"><button @click=${() => this.resetProject()}>Reset to starter</button><span class="spacer"></span><button @click=${() => (this.dialog = false)}>Close</button></div>
+        <div class="row"><button @click=${() => this.resetProject()}>Reset the starter project</button><span class="spacer"></span><button @click=${() => (this.dialog = false)}>Close</button></div>
       </div>
     </div>`;
   }
 
   render() {
     const booted = this.linuxState === "ready" || this.linuxState === "busy";
-    const npmOff = !booted || this.linuxState === "busy" || !this.#bootedWisp;
-    const npmTitle = !booted
-      ? "Boot Linux first"
-      : this.#bootedWisp ? "" : "Linux has no network: click the Network button";
+    const npmOff = !booted || this.linuxState === "busy";
+    const npmTitle = !booted ? (this.linuxState === "booting" ? "Linux is starting…" : "Boot Linux first") : "";
     return html`
       <header>
-        <strong>unkernel IDE</strong>
-        ${tip("New project, or import one from GitHub or a zip", html`<button @click=${() => (this.dialog = true)}>Project…</button>`)}
+        <strong>unplayground</strong>
+        ${tip("Switch projects, create one, or import from GitHub or a zip", html`<button class="project-name" @click=${() => (this.dialog = true)}>${getProject(this.project.id)?.title ?? this.project.id} ▾</button>`)}
         ${tip(`Build in the page with esbuild, in well under a second (${MOD}+S)`, html`<button @click=${() => this.bundleFast()} ?disabled=${this.bundling}>Bundle (fast)</button>`)}
         ${tip(this.linuxState === "off" ? "Start Alpine Linux in this tab, with a shell in the terminal" : "Linux is running",
           html`<button @click=${() => this.bootLinux().catch(() => {})} ?disabled=${this.linuxState !== "off"}>Boot Linux</button>`)}
@@ -1030,17 +1086,17 @@ export class IdeApp extends LitElement implements IdeApi {
           html`<button @click=${() => this.npm("install").catch((e) => this.log(String(e)))} ?disabled=${npmOff}>npm install</button>`)}
         ${tip(npmTitle || "Run the build script in Linux (vite build)",
           html`<button @click=${() => this.npm("build").catch((e) => this.log(String(e)))} ?disabled=${npmOff}>npm run build</button>`)}
-        ${tip(!booted ? "Boot Linux first" : !this.#bootedWisp ? npmTitle : "Run Vite's dev server in Linux and preview it, with hot reload",
+        ${tip(!booted ? npmTitle : "Run Vite's dev server in Linux and preview it, with hot reload",
           html`<button
             @click=${() => (this.devState === "on" ? this.stopDevServer() : this.startDevServer().catch(() => {}))}
-            ?disabled=${!booted || this.devState === "starting" || (!this.#bootedWisp && this.devState === "off")}
+            ?disabled=${!booted || this.devState === "starting"}
           >${this.devState === "on" ? "Stop vite dev" : this.devState === "starting" ? "Starting vite…" : "vite dev"}</button>`)}
         <span class="status">${this.statusText}</span>
         <span class="spacer"></span>
         <span class="status">${this.diagSummary}</span>
         ${tip("Let AI agents use this IDE through a local js-bridge-mcp server",
           html`<button @click=${() => this.toggleMcp()}>MCP: ${this.mcpState}</button>`)}
-        ${tip("Linux's internet access, needed for npm. Click to set it up.",
+        ${tip("Linux's network: npm and Alpine packages work out of the box; an optional proxy adds the rest",
           html`<button class="net ${this.netState}" @click=${() => ((this.netTest = ""), (this.netDialog = true))}>${this.#netLabel()}${this.#needsReboot ? " (reload to apply)" : ""}</button>`)}
         ${tip("Command palette (Shift Shift)", html`<button class="icon" @click=${() => this.palette()}>⌕</button>`)}
         ${tip("Help (F1)", html`<button class="icon help-btn" @click=${() => showHelp()}>?</button>`, "left")}

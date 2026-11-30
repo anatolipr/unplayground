@@ -11,7 +11,7 @@ description: Transpile or bundle JavaScript/TypeScript (Lit, Vite-style projects
 
 1. **Each source file is served as its own module**, and its imports are URLs or covered by an import map: use `transform(code, { path, tsconfig })` per file. Imports are kept as they are.
 2. **You want one servable `dist/`** (`index.html`, `main.js`, `main.css`, assets) from a set of files: use `bundle({ files })`. npm packages come from esm.sh, at the versions in `/package.json`.
-3. **The project needs Vite plugins, npm scripts or packages esm.sh cannot serve**: use `createLinux({ files, wisp })`, then `npmInstall()`, `npmRun("build")` and `readFiles("/dist")`. It needs a Wisp proxy URL, and it is slow (about 80 s to install, about 12 s to build).
+3. **The project needs Vite plugins, npm scripts or packages esm.sh cannot serve**: use `createLinux({ files, persist: true, projectId })`, then `npmInstall()`, `npmRun("build")` and `readFiles("/dist")`. npm needs no proxy. It is slow the first time (about 70 s to install, about 12 s to build) and about 1 s on later visits with `persist`.
 
 Start with 1 or 2. Move to 3 only when 2 fails, or when the project depends on plugins.
 
@@ -44,7 +44,7 @@ Start with 1 or 2. Move to 3 only when 2 fails, or when the project depends on p
 ## Minimal example
 
 ```js
-const up = await import("https://YOUR-CDN/unplayground/0.1.0/unplayground.js");
+const up = await import("https://playground.scaffoldify.com/lib/0.1.0/unplayground.js");
 const res = await up.bundle({
   files: {
     "/index.html": '<script type="module" src="/src/main.ts"></script><hello-x></hello-x>',

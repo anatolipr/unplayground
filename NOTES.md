@@ -161,8 +161,27 @@ Tested from another origin with `spike/lib-events.ts` and in `example.html`:
 - `attachTerminal(term)` runs an interactive login shell in `/work` (`TERM=xterm-256color`). It worked in `example.html` with xterm.js from esm.sh, while `npm install` ran next to it.
 - Fixed: `example.html` had a literal `</script>` inside its inline script, which ended the script early.
 
+## Round 5: StackBlitz-style start, per-project caching, no proxy for npm, hosting (2026-11-30)
+
+- **npm needs no proxy.**
+  - `registry.npmjs.org` sends `access-control-allow-origin: *` on metadata and tarballs.
+  - The guest's npm uses `http://registry.npmjs.org/`, and unkernel's net `routes` answer those requests with the page's `fetch()`. npm's `replace-registry-host` rewrites tarball URLs, and the lockfile keeps `https://`.
+  - Alpine's mirror sends no CORS headers, so `dl-cdn.alpinelinux.org` is routed to a same-origin `/mirror/` (a Vite middleware or a Pages Function).
+  - Measured in Node: `apk add nodejs npm` took 6.6 s and `npm install lit` 19 s, with no Wisp at all.
+- **A Cloudflare-hosted Wisp would not work for npm**: Workers cannot open TCP sockets to Cloudflare-proxied hosts, and `registry.npmjs.org` is one.
+- **Persistent VM disk.**
+  - unkernel's data disk (`{ kind: "data", template: "bundled", name, size: 8 GiB }`) keeps the root overlay (`/data/distros/alpine/upper`) in IndexedDB, behind a Web Locks lock.
+  - A first attempt symlinked `/work/node_modules` (on the 9p mount) to the disk. npm replaced the symlink, so `node_modules` went to page memory, and a reload reinstalled (48 s).
+  - A bind mount fixed it: reloads were then cached in **1.0 s** locally and **2.4 s** on Cloudflare.
+- **Cloudflare Pages serves static files without Range support** (it answers 200 with the whole file). unkernel needs Range for the distro image, so `/distros/*` and `/lib/<v>/distros/*` are Pages Functions that slice the image from memory.
+- Deployed to the preview `preview.unplayground.pages.dev`:
+  - the IDE passes `smoke.ts --linux --ui`;
+  - the starter's first `npm install` took 81 s, a reload 2.4 s, and `npm run build` 12.7 s;
+  - the library, imported from another origin with no proxy, booted in 1.1 s, installed in 67 s and built in 11 s.
+
 ## Still open
 
 - `extends` pointing to an npm package (for example `@tsconfig/strictest`) in the fast path: it is reported, not applied. The guest's `tsc` applies it.
 - Vite plugins in the fast path: they cannot run in a page. The IDE detects them and points to the guest.
 - The VM's network is chosen at boot. Changing it needs a page reload, because unkernel runs one kernel per thread.
+- A full VM snapshot (running processes, such as a dev server) is not saved. Only the disk is kept. unkernel has `snapshot()`/`restore`, but its size is the guest's memory (hundreds of MB) per project.

@@ -29,16 +29,20 @@ const TOPICS: { id: string; title: string; body: TemplateResult }[] = [
         <li><strong>npm run build</strong> runs your build script. The preview reloads when it is done.</li>
         <li><strong>vite dev</strong> runs Vite's dev server in the VM and shows it in the preview, with hot reload.</li>
       </ul>
-      <p>The VM's packages and <code>node_modules</code> are lost when you reload the page. Your project files are kept.</p>`,
+      <p><strong>Linux boots by itself</strong> when the page opens. A project with a <code>package.json</code> and no
+        <code>node_modules</code> yet gets <code>npm install</code> once. Both can be turned off in the palette (Shift Shift, "Auto-").</p>
+      <p><strong>Everything is cached in this browser, per project.</strong> Node, npm's cache and each project's
+        <code>node_modules</code> live on the VM's disk in IndexedDB, so reopening a project takes about a second instead of a
+        minute or more. Only one tab at a time keeps the disk. A second tab runs on a copy in memory.</p>`,
   },
   {
     id: "network",
     title: "Network",
-    body: html`<p>npm, apk and <code>vite dev</code> need the internet. A web page cannot open raw network connections, so the VM's traffic goes
-      through a small relay on your computer: a <em>Wisp proxy</em>. Start it with <code>npm run wisp</code> in this project's folder.
-      The IDE finds it at <code>ws://localhost:8090/</code> when the page loads.</p>
-      <p>The proxy only lets the VM reach the npm registry, GitHub and Alpine's package mirror. The VM's network is set when Linux boots.
-      If you change it later, reload the page.</p>`,
+    body: html`<p><strong>npm and Alpine's packages work out of the box.</strong> The page fetches the npm registry for the VM
+      (it allows that), and Alpine's packages come through this site's <code>/mirror/</code>.</p>
+      <p>For anything else (git dependencies from GitHub, other registries, <code>curl</code>), the VM needs a <em>Wisp proxy</em>,
+      a small relay on your computer, because a web page cannot open raw network connections. Run <code>npm run wisp</code> in a
+      checkout of unplayground. The IDE finds it at <code>ws://localhost:8090/</code>, or you can set it in the Network dialog.</p>`,
   },
   {
     id: "projects",
@@ -50,6 +54,8 @@ const TOPICS: { id: string; title: string; body: TemplateResult }[] = [
           You can import a subfolder, such as <code>github.com/owner/repo/tree/main/examples/app</code>.</li>
         <li>A <strong>zip file</strong>: pick one, or drop it anywhere on the IDE.</li>
       </ul>
+      <p>Each project gets its own address (<code>?p=…</code>) and its own cache. Open any of them again from the
+        <strong>project name</strong> in the toolbar (Recent). Importing the same repository or zip again reuses its cache.</p>
       <p>To save your work elsewhere, right-click the file area and choose <em>Download project (.zip)</em>.</p>`,
   },
   {

@@ -90,7 +90,9 @@ export interface TerminalLike {
 
 export type LinuxOptions = {
   files?: Files;
-  /** Wisp proxy URL for the VM's network (npm, apk). */
+  /** Alpine mirror with CORS (installs Node once). Default: /mirror on the module's origin. npm needs nothing. */
+  mirror?: string;
+  /** Optional Wisp proxy for other hosts (git deps, other registries, curl). */
   wisp?: string;
   onOutput?: (text: string) => void;
   /** Boot stages, phases, each command's start/output/end, guest file changes, logs. */
