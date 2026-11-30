@@ -42,10 +42,23 @@ The IDE follows the OS light or dark setting (editor: One Dark or the default li
 | **npm run build** | Runs `vite build` in the guest. The guest writes `dist/` and the file tree shows it. The preview reloads. |
 | **vite dev** | Runs `vite dev` in the guest (it runs `npm install` first if `node_modules/vite` is missing). The preview then comes from the guest's dev server, with HMR: CSS is swapped in place (about 0.2 s), and modules without an HMR boundary, such as Lit elements, get the full reload Vite asks for (about 1 s). |
 | **Network** | The VM's internet access: on, off, or "proxy not running". Opens the network dialog. |
+| **⌕** or Shift Shift | Command palette: every command, and every file to open, with fuzzy search. Recent commands come first. |
+| **?** or F1 | Help, with topics. Small **?** buttons in dialogs open the matching topic, and toolbar buttons have tooltips. |
 | **Project…** | A dialog with three parts. **New project** is a wizard: template, name, strict TS, and an option to make the generated app register its own MCP tools. **Public GitHub repository** takes `owner/repo`, `owner/repo#branch`, or a `github.com/…/tree/REF/sub/dir` URL. **Zip file** imports an uploaded zip; you can also drop one onto the IDE. Each of them replaces the project. |
 | **MCP: off** | Loads js-bridge-mcp's client from `http://localhost:8766` (`?mcp=URL` changes it, and the `?mcp` parameter also connects on load), registers the IDE's tools, and connects as `unkernel-ide`. |
 
 Both build paths write to the same `dist/`, so the preview shows whichever build ran last. `node_modules/` stays in the guest. It is never copied back into the project.
+
+## Files
+
+- **Right-click menus**, in the style of htmlpaint:
+  - A **file**: open, rename or move (F2), duplicate, copy path, copy guest path (`/work/…`), download, new file next to it, delete (Del).
+  - A **folder**: new file, new folder, upload files here, rename, copy path, download the folder as a zip, collapse, delete.
+  - The **empty area**, or **⋯**: new file, new folder, upload, new project or import, download the project as a zip (without `dist/`), collapse all, expand all.
+- Rename, new and delete use in-page dialogs, not `prompt()`. A name such as `components/button.ts` creates the folders too.
+- **Drag** a file or folder onto a folder to move it. Drop files from your computer to add them. Drop a zip on the empty area to import it as the project.
+- **Preview pop-out** (⧉) opens `/preview/` in its own tab. That tab still gets its files, and with `vite dev` its HMR socket, through the IDE tab: the service worker asks the IDE window, and the HMR shim posts to `window.opener`. Bundles and builds reload it through a `BroadcastChannel`.
+- **In the terminal**: `node`, `npm` and `npx` in `/usr/local/bin` install Alpine's packages on first use. Without the network, they say so. This replaces unkernel's kw shim, which downloads Node from `unofficial-builds.nodejs.org`, a host the proxy blocks.
 
 ## Project sources
 
@@ -72,7 +85,7 @@ Start the server with `npx js-bridge-mcp`, point an MCP client at `http://localh
 | Tool | Does |
 |---|---|
 | `status` | Linux, dev server, network, entry, current file |
-| `list_files`, `read_file`, `write_file`, `delete_file` | The project files. The guest's `/work` sees changes at once. |
+| `list_files` (`prefix`, `sizes`), `read_file` (`from`/`to` lines), `write_file`, `edit_file` (exact replace), `move_file`, `delete_file`, `search_files` (text or regex: `path:line: text`), `open_file` | The project files. Plain-text results keep the token count low. The guest's `/work` sees changes at once. |
 | `bundle`, `diagnostics` | Fast esbuild build into `dist/`; TypeScript diagnostics |
 | `boot_linux`, `run`, `npm` | Boot the guest; run a shell command in `/work` (exit code and output); `npm install` or `npm run build` |
 | `start_dev_server`, `stop_dev_server`, `reload_preview` | The guest's `vite dev` |
@@ -145,6 +158,7 @@ node spike/smoke.ts --linux         # + boot Linux, type into the shell
 node spike/smoke.ts --npm           # + npm install, npm run build, guest dist/ in the tree
 node spike/smoke.ts --projects      # + wizard (3 templates), GitHub subdirectory import, zip upload
 node spike/smoke.ts --dev           # + vite dev in the guest, edit and reload through it
+node spike/smoke.ts --ui            # + context menus, dialogs, palette, pop-out preview
 node spike/smoke.ts --mcp --hold    # + connect to js-bridge-mcp and keep the page open for an MCP client
 node spike/smoke.ts --linux --browser firefox   # or webkit: Playwright's builds (npx playwright install webkit)
 ```

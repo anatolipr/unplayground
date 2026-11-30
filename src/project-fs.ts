@@ -39,6 +39,29 @@ export class ProjectFs extends EventTarget {
     }
   }
 
+  /** Move a file, or a directory with everything below it. Returns the number of files moved. */
+  rename(from: string, to: string, origin = "host"): number {
+    if (from === to) return 0;
+    const prefix = from + "/";
+    const moves = [...this.files.keys()].filter((p) => p === from || p.startsWith(prefix));
+    if (!moves.length) throw new Error(`no such file or directory: ${from}`);
+    const target = (p: string) => to + p.slice(from.length);
+    for (const p of moves) if (this.files.has(target(p)) && !moves.includes(target(p))) throw new Error(`already exists: ${target(p)}`);
+    for (const p of moves) {
+      const d = this.files.get(p)!;
+      this.delete(p, origin);
+      this.write(target(p), d, origin);
+    }
+    return moves.length;
+  }
+
+  /** True if `path` is a directory (some file is below it). */
+  isDir(path: string): boolean {
+    const prefix = path.replace(/\/$/, "") + "/";
+    for (const p of this.files.keys()) if (p.startsWith(prefix)) return true;
+    return false;
+  }
+
   paths(): string[] {
     return [...this.files.keys()].sort();
   }

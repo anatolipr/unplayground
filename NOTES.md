@@ -121,6 +121,13 @@ Results of `spike/smoke.ts --linux` (load, bundle, preview, diagnostics, boot, s
 - Checked: the anonymous path on a public repository (11 files, a PNG intact); the blob endpoint, which answered 200; and the relay, which reaches GitHub (with a dummy client ID GitHub answered `Not Found`) and refuses non-loopback origins with 403.
 - **Not tested end to end**: a real device-flow sign-in and a private-repository import. They need a registered OAuth App and a GitHub login. I did not use the local `gh` credentials for testing.
 
+## Round 3: files, palette, help, pop-out (2026-11-29)
+
+- `spike/smoke.ts --ui` passes in Chrome and WebKit 26.5. It covers context-menu duplicate, rename/move and delete, new folder, the palette (Shift Shift), and the pop-out tab reloading after a bundle.
+- In Firefox 153 (Playwright), everything except the pop-out passes. Playwright's Firefox leaves a popup opened by the COOP page at `about:blank`, so the pop-out in Firefox is not verified.
+- The new MCP file tools (`search_files`, `edit_file`, `move_file`, `list_files`) were called from a real MCP client and worked. The edits were reverted afterwards.
+- Terminal `npm --version` before any install used to hit unkernel's kw shim (`npm: cannot reach https://unofficial-builds.nodejs.org/download`). The wrappers in `/usr/local/bin` now install with apk: 10 s with the network, and a clear message without it.
+
 ## Still open
 
 - `extends` pointing to an npm package (for example `@tsconfig/strictest`) in the fast path: it is reported, not applied. The guest's `tsc` applies it.

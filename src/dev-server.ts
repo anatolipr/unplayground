@@ -19,6 +19,7 @@
 // HMR path. Vite's own watcher is told to ignore everything.
 import type { Subprocess } from "unkernel/web";
 import type { Linux } from "./linux";
+import { POPOUT_RELOAD } from "./preview";
 import { tunnelWebSocket } from "./ws-tunnel";
 
 export const DEV_PORT = 5173;
@@ -84,7 +85,10 @@ const HMR_SHIM = `<script>(() => {
         else if (m.t === "error") this.fire(new Event("error"));
         else if (m.t === "close") { this.readyState = 3; this.fire(new CloseEvent("close", { code: m.code || 1000, wasClean: m.code === 1000 })); }
       };
-      parent.postMessage({ type: "ide-ws-open", url: this.url, protocols }, location.origin, [ch.port2]);
+      // The IDE is the parent of the preview iframe, or the opener of a popped-out preview tab.
+      const ide = parent !== self ? parent : opener;
+      if (!ide) { setTimeout(() => { this.readyState = 3; this.fire(new CloseEvent("close", { code: 1006 })); }); return; }
+      ide.postMessage({ type: "ide-ws-open", url: this.url, protocols }, location.origin, [ch.port2]);
     }
     fire(e) { this.dispatchEvent(e); const h = this["on" + e.type]; if (h) h.call(this, e); }
     send(d) { if (this.readyState === 1) this.port.postMessage({ t: "send", d: String(d) }); }
@@ -171,7 +175,7 @@ export class DevServer {
     if (!(res.headers.get("content-type") ?? "").includes("text/html")) return res;
     const html = await res.text();
     const at = html.search(/<head[^>]*>/i);
-    const out = at < 0 ? HMR_SHIM + html : html.replace(/<head[^>]*>/i, (m) => m + HMR_SHIM);
+    const out = at < 0 ? HMR_SHIM + POPOUT_RELOAD + html : html.replace(/<head[^>]*>/i, (m) => m + HMR_SHIM + POPOUT_RELOAD);
     const headers = new Headers(res.headers);
     headers.delete("content-length");
     return new Response(out, { status: res.status, headers });

@@ -3,6 +3,26 @@
 import { checkSupport, createKernel, MemoryFs, type KernelHandle, type MemoryFsChange, type Pty } from "unkernel/web";
 import type { ProjectFs } from "./project-fs";
 
+/**
+ * /usr/local/bin/{node,npm,npx}: Node and npm from Alpine (apk), installed on
+ * first use. Without these, a shell finds unkernel's kw shim
+ * (/usr/lib/kw/bin, last on PATH), which downloads Node from
+ * unofficial-builds.nodejs.org, a host the IDE's proxy does not allow.
+ */
+const NODE_WRAPPER = `#!/bin/sh
+# unkernel IDE: node, npm and npx come from Alpine's packages.
+name=\$(basename "\$0")
+if [ ! -x "/usr/bin/\$name" ]; then
+  echo "[\$name] first use: installing nodejs and npm with apk (about 10 s)..." >&2
+  grep -q community /etc/apk/repositories || sed 's#/main\$#/community#' /etc/apk/repositories | head -1 | sudo tee -a /etc/apk/repositories >/dev/null
+  if ! sudo apk add --no-progress -q nodejs npm >&2; then
+    echo "[\$name] apk add failed: the VM has no network. Turn it on with the Network button in the IDE toolbar." >&2
+    exit 127
+  fi
+fi
+exec "/usr/bin/\$name" "\$@"
+`;
+
 /** Guest paths that never go back into the project (too many files). */
 const NO_SYNC = /^\/(node_modules|\.npm|\.cache)(\/|$)/;
 
@@ -44,6 +64,10 @@ export class Linux {
     // exec() waits for kwtty and the /work mount: that is "booted" for us.
     await this.vm.exec("true");
     this.bootMs = performance.now() - t0;
+    await this.vm.exec("sh", ["-c", "cat > /usr/local/bin/node && chmod 755 /usr/local/bin/node && ln -sf node /usr/local/bin/npm && ln -sf node /usr/local/bin/npx"], {
+      user: "root",
+      input: NODE_WRAPPER,
+    });
 
     this.#unsub.push(this.mem.onChange((c) => this.#fromGuest(c)));
     this.#unsub.push(project.onChange((e) => {

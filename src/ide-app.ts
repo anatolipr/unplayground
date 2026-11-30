@@ -10,6 +10,9 @@ import { Editor } from "./editor";
 import { deviceFlowAvailable, getToken, relayUrl, setToken, signInWithDeviceFlow, whoAmI, type DeviceCode } from "./github-auth";
 import { findEntry, importGitHub, importZip } from "./importers";
 import { DEFAULT_WISP, probeWisp, resolveWisp, saveWisp } from "./network";
+import { baseName, checkName, copyName, dirName, downloadFile, downloadZip, joinName, pickFiles, readUpload } from "./file-ops";
+import { helpLink, MOD, showHelp } from "./ui/help";
+import { askText, confirmDialog, onShiftShift, showContextMenu, showPalette, type MenuItem, type PaletteItem } from "./ui/overlays";
 import { Linux } from "./linux";
 import { connectMcp, MCP_HOST, type IdeApi } from "./mcp";
 import { deepText, type PreviewSource } from "./preview";
@@ -38,6 +41,9 @@ const TERM_THEMES = {
     brightBlack: "#696c77", brightRed: "#e45649", brightGreen: "#50a14f", brightYellow: "#986801", brightBlue: "#4078f2", brightMagenta: "#a626a4", brightCyan: "#0184bc", brightWhite: "#383a42",
   },
 };
+/** A hover tooltip that also works on disabled buttons. */
+const tip = (text: string, content: unknown, side: "" | "left" = "") => html`<span class="tip ${side}" data-tip=${text}>${content}</span>`;
+
 const termTheme = () => (darkScheme.matches ? TERM_THEMES.dark : TERM_THEMES.light);
 const NOT_SOURCE = /^\/(dist|node_modules)\//;
 
@@ -60,6 +66,9 @@ export class IdeApp extends LitElement implements IdeApi {
     ghDevice: { state: true },
     ghFlow: { state: true },
     wisp: { state: true },
+    selected: { state: true },
+    emptyDirs: { state: true },
+    dropTarget: { state: true },
     netState: { state: true },
     netDialog: { state: true },
     netTest: { state: true },
@@ -67,6 +76,11 @@ export class IdeApp extends LitElement implements IdeApi {
   declare private paths: string[];
   declare private current: string | undefined;
   declare private collapsed: Set<string>;
+  /** The tree's selection (a file or a directory), for F2/Delete and the menu. */
+  declare private selected: string | undefined;
+  /** Directories made with "New folder" that have no files yet (not saved). */
+  declare private emptyDirs: Set<string>;
+  declare private dropTarget: string | undefined;
   declare private linuxState: LinuxState;
   declare private statusText: string;
   declare private diagSummary: string;
@@ -105,6 +119,7 @@ export class IdeApp extends LitElement implements IdeApi {
     super();
     this.paths = [];
     this.collapsed = new Set();
+    this.emptyDirs = new Set();
     this.linuxState = "off";
     this.statusText = "";
     this.diagSummary = "";
@@ -131,7 +146,10 @@ export class IdeApp extends LitElement implements IdeApi {
       this.#treeTimer = setTimeout(() => (this.paths = this.project.paths()), 50);
       if (e.origin !== "guest") this.#dev?.changed(e.path, e.type, !e.created);
       if (e.origin === "editor") return;
-      if (e.type === "delete") this.#editor?.close(e.path);
+      if (e.type === "delete") {
+        this.#editor?.close(e.path);
+        if (this.current === e.path) this.current = undefined;
+      }
       else this.#editor?.replace(e.path, this.project.readText(e.path) ?? "");
     });
   }
@@ -169,6 +187,13 @@ export class IdeApp extends LitElement implements IdeApi {
       e.preventDefault();
       void this.#importZipFile(f);
     });
+    onShiftShift(() => this.palette());
+    addEventListener("keydown", (e: KeyboardEvent) => {
+      if (e.key === "F1") {
+        e.preventDefault();
+        showHelp();
+      }
+    });
   }
 
   // --- files -------------------------------------------------------------------
@@ -182,23 +207,261 @@ export class IdeApp extends LitElement implements IdeApi {
     this.#scheduleDiagnostics(0);
   }
 
+  openFile(path: string) {
+    this.open(path);
+  }
+
   #openDefault() {
     const entry = findEntry(this.project);
     const candidates = this.paths.filter((p) => /^\/src\/.*\.(ts|tsx|js|jsx)$/.test(p) && p !== entry);
     this.open(candidates[0] ?? (this.project.read(entry) !== undefined ? entry : this.paths.find((p) => !NOT_SOURCE.test(p))));
   }
 
-  async newFile() {
-    const p = prompt("New file path", "/src/new-file.ts");
-    if (!p) return;
-    const path = p.startsWith("/") ? p : "/" + p;
+  // --- file tree actions ---------------------------------------------------------
+
+  /** The directory a new item goes in: the selection's, or the root (""). */
+  #targetDir(path = this.selected): string {
+    if (!path) return "";
+    return this.project.isDir(path) || this.emptyDirs.has(path) ? path : dirName(path);
+  }
+
+  async newFile(dir = this.#targetDir()) {
+    const name = await askText({ title: "New file", label: `In ${dir || "/"}`, value: "new-file.ts", ok: "Create", validate: checkName,
+      hint: "A path such as components/button.ts creates the folders too." });
+    if (!name) return;
+    const path = joinName(dir, name);
     if (this.project.read(path) === undefined) this.project.write(path, "");
+    this.#dropEmptyDirs(path);
+    this.#reveal(path);
     this.open(path);
   }
 
+  async newFolder(dir = this.#targetDir()) {
+    const name = await askText({ title: "New folder", label: `In ${dir || "/"}`, value: "", ok: "Create", validate: checkName });
+    if (!name) return;
+    const path = joinName(dir, name);
+    this.emptyDirs = new Set([...this.emptyDirs, path]);
+    this.#reveal(path);
+    this.selected = path;
+  }
+
+  async renamePath(path: string) {
+    const isDir = this.project.isDir(path) || this.emptyDirs.has(path);
+    const to = await askText({ title: `Rename ${isDir ? "folder" : "file"}`, value: path, ok: "Rename", validate: checkName,
+      hint: "Change the folder part to move it." });
+    if (!to || to === path) return;
+    const target = to.startsWith("/") ? to : "/" + to;
+    try {
+      if (this.emptyDirs.has(path)) this.emptyDirs = new Set([...this.emptyDirs].map((d) => (d === path ? target : d)));
+      else this.project.rename(path, target);
+      this.#afterMove(path, target);
+    } catch (e) {
+      await confirmDialog({ title: "Cannot rename", message: (e as Error).message, ok: "OK" });
+    }
+  }
+
+  async movePath(path: string, toDir: string) {
+    const target = `${toDir}/${baseName(path)}`;
+    if (target === path || toDir === path || toDir.startsWith(path + "/")) return;
+    try {
+      this.project.rename(path, target);
+      this.#dropEmptyDirs(target);
+      this.#afterMove(path, target);
+      this.log(`moved ${path} to ${target}`);
+    } catch (e) {
+      await confirmDialog({ title: "Cannot move", message: (e as Error).message, ok: "OK" });
+    }
+  }
+
+  #afterMove(from: string, to: string) {
+    if (this.current === from || this.current?.startsWith(from + "/")) this.open(to + this.current.slice(from.length));
+    this.selected = to;
+    this.#reveal(to);
+  }
+
+  duplicate(path: string) {
+    const to = copyName(this.project, path);
+    this.project.write(to, this.project.read(path)!);
+    this.selected = to;
+    this.open(to);
+  }
+
   async deleteFile(path: string) {
-    if (!confirm(`Delete ${path}?`)) return;
+    const files = this.project.paths().filter((p) => p === path || p.startsWith(path + "/"));
+    const isDir = files.length > 1 || files[0] !== path;
+    const ok = await confirmDialog({
+      title: `Delete ${isDir ? "folder" : "file"}`,
+      message: isDir ? `Delete ${path} and the ${files.length} file${files.length === 1 ? "" : "s"} in it?` : `Delete ${path}?`,
+      ok: "Delete",
+      danger: true,
+    });
+    if (!ok) return;
+    this.emptyDirs = new Set([...this.emptyDirs].filter((d) => d !== path && !d.startsWith(path + "/")));
     this.project.delete(path);
+    if (this.selected === path) this.selected = undefined;
+  }
+
+  async uploadInto(dir: string, files?: File[]) {
+    files ??= await pickFiles();
+    for (const f of files) {
+      const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
+      this.project.write(`${dir}/${rel}`, await readUpload(f));
+    }
+    if (files.length) {
+      this.#dropEmptyDirs(`${dir}/x`);
+      this.log(`✓ added ${files.length} file${files.length === 1 ? "" : "s"} to ${dir || "/"}`);
+    }
+  }
+
+  #dropEmptyDirs(path: string) {
+    const keep = [...this.emptyDirs].filter((d) => !path.startsWith(d + "/"));
+    if (keep.length !== this.emptyDirs.size) this.emptyDirs = new Set(keep);
+  }
+
+  /** Expand the folders above `path`. */
+  #reveal(path: string) {
+    const s = new Set(this.collapsed);
+    for (let d = dirName(path); d; d = dirName(d)) s.delete(d);
+    this.collapsed = s;
+  }
+
+  #setCollapsed(all: boolean) {
+    const dirs = new Set<string>();
+    for (const p of [...this.paths, ...this.emptyDirs]) for (let d = dirName(p); d; d = dirName(d)) dirs.add(d);
+    for (const d of this.emptyDirs) dirs.add(d);
+    this.collapsed = all ? dirs : new Set();
+  }
+
+  #menuFor(path: string | undefined, e: MouseEvent) {
+    e.preventDefault();
+    e.stopPropagation();
+    this.selected = path;
+    const copy = (t: string) => void navigator.clipboard.writeText(t);
+    const items: MenuItem[] = !path
+      ? [
+          { label: "New file…", action: () => this.newFile("") },
+          { label: "New folder…", action: () => this.newFolder("") },
+          { label: "Upload files…", action: () => this.uploadInto("") },
+          "-",
+          { label: "New project / import…", action: () => (this.dialog = true), hint: "Template, GitHub or zip: replaces the project" },
+          { label: "Download project (.zip)", action: () => downloadZip(this.project, "", "project"), hint: "Without dist/" },
+          "-",
+          { label: "Collapse all", action: () => this.#setCollapsed(true) },
+          { label: "Expand all", action: () => this.#setCollapsed(false) },
+        ]
+      : this.project.isDir(path) || this.emptyDirs.has(path)
+        ? [
+            { label: "New file…", action: () => this.newFile(path) },
+            { label: "New folder…", action: () => this.newFolder(path) },
+            { label: "Upload files here…", action: () => this.uploadInto(path) },
+            "-",
+            { label: "Rename…", shortcut: "F2", action: () => this.renamePath(path) },
+            { label: "Copy path", action: () => copy(path) },
+            { label: "Download folder (.zip)", action: () => downloadZip(this.project, path, baseName(path)), disabled: !this.project.isDir(path) },
+            { label: this.collapsed.has(path) ? "Expand" : "Collapse", action: () => this.#toggleDir(path) },
+            "-",
+            { label: "Delete folder", shortcut: "Del", danger: true, action: () => this.deleteFile(path) },
+          ]
+        : [
+            { label: "Open", action: () => this.open(path), disabled: this.project.readText(path) === undefined || typeof this.project.read(path) !== "string" },
+            ...(path.endsWith(".html") && path.startsWith("/dist/")
+              ? [{ label: "Open in preview", action: () => this.showInPreview(path) } as MenuItem]
+              : []),
+            "-",
+            { label: "Rename / move…", shortcut: "F2", action: () => this.renamePath(path) },
+            { label: "Duplicate", action: () => this.duplicate(path) },
+            { label: "Copy path", action: () => copy(path) },
+            { label: "Copy guest path", action: () => copy("/work" + path), hint: "The path in the Linux terminal" },
+            { label: "Download", action: () => downloadFile(this.project, path) },
+            "-",
+            { label: "New file next to it…", action: () => this.newFile(dirName(path)) },
+            "-",
+            { label: "Delete", shortcut: "Del", danger: true, action: () => this.deleteFile(path) },
+          ];
+    showContextMenu(e.clientX, e.clientY, items);
+  }
+
+  #toggleDir(path: string) {
+    const s = new Set(this.collapsed);
+    s.has(path) ? s.delete(path) : s.add(path);
+    this.collapsed = s;
+  }
+
+  #treeKey(e: KeyboardEvent) {
+    const p = this.selected;
+    if (!p) return;
+    if (e.key === "F2") void this.renamePath(p);
+    else if (e.key === "Delete" || (e.key === "Backspace" && e.metaKey)) void this.deleteFile(p);
+    else if (e.key === "Enter" && !this.project.isDir(p)) this.open(p);
+    else return;
+    e.preventDefault();
+  }
+
+  // --- drag and drop in the tree ----------------------------------------------------
+
+  #dragOver(dir: string, e: DragEvent) {
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer!.dropEffect = e.dataTransfer!.types.includes("Files") ? "copy" : "move";
+    this.dropTarget = dir;
+  }
+
+  async #drop(dir: string, e: DragEvent) {
+    e.preventDefault();
+    e.stopPropagation();
+    this.dropTarget = undefined;
+    const moving = e.dataTransfer?.getData("application/x-ide-path");
+    if (moving) return this.movePath(moving, dir);
+    const files = [...(e.dataTransfer?.files ?? [])];
+    if (files.length === 1 && files[0].name.endsWith(".zip") && !dir) {
+      const asProject = await confirmDialog({ title: "Import zip?", message: `Replace the project with the contents of ${files[0].name}? (Cancel adds the zip as a file.)`, ok: "Replace project" });
+      if (asProject) return this.#importZipFile(files[0]);
+    }
+    await this.uploadInto(dir, files);
+  }
+
+  // --- palette, preview pop-out --------------------------------------------------------
+
+  palette() {
+    const booted = this.linuxState === "ready" || this.linuxState === "busy";
+    const cmd = (id: string, label: string, run: () => unknown, detail?: string): PaletteItem => ({ id, label, run, detail, group: "Command" });
+    const items: PaletteItem[] = [
+      cmd("bundle", "Bundle (fast)", () => this.bundleFast(), `${MOD}+S`),
+      cmd("boot", booted ? "Linux is running" : "Boot Linux", () => this.bootLinux().catch(() => {})),
+      cmd("npm-install", "npm install", () => this.npm("install").catch((e) => this.log(String(e))), "Linux"),
+      cmd("npm-build", "npm run build", () => this.npm("build").catch((e) => this.log(String(e))), "Linux"),
+      cmd("vite-dev", this.devState === "on" ? "Stop vite dev" : "Start vite dev", () => (this.devState === "on" ? this.stopDevServer() : this.startDevServer().catch(() => {})), "Linux"),
+      cmd("reload", "Reload preview", () => this.reloadPreview()),
+      cmd("popout", "Pop out preview (new tab)", () => this.popOutPreview()),
+      cmd("new-file", "New file…", () => this.newFile()),
+      cmd("new-folder", "New folder…", () => this.newFolder()),
+      cmd("upload", "Upload files…", () => this.uploadInto(this.#targetDir())),
+      cmd("download", "Download project (.zip)", () => downloadZip(this.project, "", "project")),
+      cmd("project", "New project / import (GitHub, zip)…", () => (this.dialog = true)),
+      cmd("network", "Network settings…", () => ((this.netTest = ""), (this.netDialog = true))),
+      cmd("mcp", "Connect MCP (js-bridge-mcp)", () => this.toggleMcp()),
+      cmd("terminal", "Focus terminal", () => this.#term.focus()),
+      cmd("clear-log", "Clear build log", () => (this.querySelector("#log")!.textContent = "")),
+      cmd("collapse", "Collapse all folders", () => this.#setCollapsed(true)),
+      cmd("help", "Help", () => showHelp(), "F1"),
+      cmd("keys", "Keyboard shortcuts", () => showHelp("keys")),
+      ...this.paths
+        .filter((p) => !p.startsWith("/dist/") && typeof this.project.read(p) === "string")
+        .map((p): PaletteItem => ({ id: "file:" + p, label: baseName(p), detail: dirName(p) || "/", group: "File", run: () => (this.#reveal(p), (this.selected = p), this.open(p)) })),
+    ];
+    showPalette(items);
+  }
+
+  #channel = new BroadcastChannel("unkernel-ide-preview");
+
+  /** The preview in its own tab. It gets files (and HMR) through this tab. */
+  popOutPreview(path = "/preview/") {
+    window.open(path, "unkernel-ide-preview");
+  }
+
+  showInPreview(distPath: string) {
+    const f = this.querySelector<HTMLIFrameElement>("#preview")!;
+    f.src = "/preview/" + distPath.slice("/dist/".length);
   }
 
   /** Replace the whole project (import, wizard, reset). */
@@ -406,6 +669,7 @@ export class IdeApp extends LitElement implements IdeApi {
       const n = await this.#dev.invalidate().catch(() => 0);
       if (n) this.log(`vite: invalidated ${n} module${n === 1 ? "" : "s"}`);
     }
+    this.#channel.postMessage("reload");
     const f = this.querySelector<HTMLIFrameElement>("#preview")!;
     await new Promise<void>((resolve) => {
       f.addEventListener("load", () => resolve(), { once: true });
@@ -468,7 +732,7 @@ export class IdeApp extends LitElement implements IdeApi {
       await this.replaceProject(importZip(new Uint8Array(await f.arrayBuffer())), `zip ${f.name}`);
       this.dialog = false;
     } catch (e) {
-      alert(`Import failed: ${(e as Error).message}`);
+      await confirmDialog({ title: "Import failed", message: (e as Error).message, ok: "OK" });
     } finally {
       this.busyMsg = "";
     }
@@ -477,7 +741,7 @@ export class IdeApp extends LitElement implements IdeApi {
   async #onWizard(e: SubmitEvent) {
     e.preventDefault();
     const fd = new FormData(e.target as HTMLFormElement);
-    if (!confirm("Replace the current project?")) return;
+    if (!(await confirmDialog({ title: "Create project", message: "Replace the current project with a new one? Download it first (right-click the file area) to keep it.", ok: "Replace" }))) return;
     await this.newProject({
       template: String(fd.get("template")),
       name: String(fd.get("name")),
@@ -490,12 +754,12 @@ export class IdeApp extends LitElement implements IdeApi {
   async #onGitHub(e: SubmitEvent) {
     e.preventDefault();
     const src = String(new FormData(e.target as HTMLFormElement).get("repo")).trim();
-    if (!src || !confirm(`Replace the current project with ${src}?`)) return;
+    if (!src || !(await confirmDialog({ title: "Import from GitHub", message: `Replace the current project with ${src}?`, ok: "Replace" }))) return;
     try {
       await this.importProject(src);
       this.dialog = false;
     } catch (err) {
-      alert(`Import failed: ${(err as Error).message}`);
+      await confirmDialog({ title: "Import failed", message: (err as Error).message, ok: "OK" });
     }
   }
 
@@ -511,7 +775,7 @@ export class IdeApp extends LitElement implements IdeApi {
       setToken(token);
       this.ghUser = (await whoAmI(token))?.login;
     } catch (e) {
-      if (!this.#ghAbort.signal.aborted) alert(`GitHub sign-in failed: ${(e as Error).message}`);
+      if (!this.#ghAbort.signal.aborted) await confirmDialog({ title: "GitHub sign-in failed", message: (e as Error).message, ok: "OK" });
     } finally {
       this.ghDevice = undefined;
     }
@@ -526,7 +790,7 @@ export class IdeApp extends LitElement implements IdeApi {
       setToken(token, fd.get("remember") === "on");
       this.ghUser = user?.login;
     } catch (err) {
-      alert((err as Error).message);
+      await confirmDialog({ title: "Token not accepted", message: (err as Error).message, ok: "OK" });
     }
   }
 
@@ -609,7 +873,7 @@ export class IdeApp extends LitElement implements IdeApi {
     const copy = (t: string) => void navigator.clipboard.writeText(t);
     return html`<div class="backdrop" @click=${(e: Event) => e.target === e.currentTarget && (this.netDialog = false)}>
       <div class="dialog">
-        <h2>Network for Linux</h2>
+        <div class="row"><h2>Network for Linux</h2><span class="spacer"></span>${helpLink("network", "More about the network")}</div>
         <p>The Linux VM in this page needs a network for <strong>npm install</strong>, <strong>apk add</strong> and the guest's
           <strong>vite dev</strong>. A browser page cannot open raw network connections, so the VM's traffic goes through a small
           relay that runs on your computer (a <em>Wisp proxy</em>). It only lets the VM reach the npm registry, GitHub and the
@@ -650,7 +914,7 @@ export class IdeApp extends LitElement implements IdeApi {
   }
 
   async resetProject() {
-    if (!confirm("Replace the project with the starter files? Your changes are lost.")) return;
+    if (!(await confirmDialog({ title: "Reset project", message: "Replace the project with the starter files? Your changes are lost.", ok: "Reset", danger: true }))) return;
     await this.replaceProject(seed, "starter");
     this.dialog = false;
   }
@@ -671,10 +935,11 @@ export class IdeApp extends LitElement implements IdeApi {
 
   #tree(): TreeNode {
     const root: TreeNode = { name: "", path: "", dir: true, children: [] };
-    for (const p of this.paths) {
+    for (const p of [...this.paths, ...[...this.emptyDirs].map((d) => d + "/")]) {
       let node = root;
       const parts = p.slice(1).split("/");
       parts.forEach((name, i) => {
+        if (!name) return;
         const path = node.path + "/" + name;
         const dir = i < parts.length - 1;
         let child = node.children.find((c) => c.name === name);
@@ -692,18 +957,24 @@ export class IdeApp extends LitElement implements IdeApi {
 
   #renderNode(n: TreeNode, depth: number): unknown {
     const pad = `padding-left:${8 + depth * 12}px`;
+    const drag = (e: DragEvent) => {
+      e.dataTransfer!.setData("application/x-ide-path", n.path);
+      e.dataTransfer!.effectAllowed = "move";
+    };
+    const sel = n.path === this.selected;
     if (n.dir) {
       const open = !this.collapsed.has(n.path);
-      const toggle = () => {
-        const s = new Set(this.collapsed);
-        open ? s.add(n.path) : s.delete(n.path);
-        this.collapsed = s;
-      };
-      return html`<div class="node dir" style=${pad} @click=${toggle}>${open ? "▾" : "▸"} ${n.name}</div>
+      return html`<div data-path=${n.path} class="node dir ${sel ? "selected" : ""} ${this.dropTarget === n.path ? "drop" : ""}" style=${pad} draggable="true"
+          @dragstart=${drag} @dragover=${(e: DragEvent) => this.#dragOver(n.path, e)} @dragleave=${() => (this.dropTarget = undefined)}
+          @drop=${(e: DragEvent) => this.#drop(n.path, e)}
+          @click=${() => ((this.selected = n.path), this.#toggleDir(n.path))} @contextmenu=${(e: MouseEvent) => this.#menuFor(n.path, e)}>
+          <span class="twisty">${open ? "▾" : "▸"}</span><span>${n.name}</span></div>
         ${open ? n.children.map((c) => this.#renderNode(c, depth + 1)) : nothing}`;
     }
-    return html`<div class="node file ${n.path === this.current ? "active" : ""}" style=${pad} @click=${() => this.open(n.path)}>
-      <span>${n.name}</span><button class="x" title="Delete" @click=${(e: Event) => (e.stopPropagation(), this.deleteFile(n.path))}>×</button>
+    return html`<div data-path=${n.path} class="node file ${n.path === this.current ? "active" : ""} ${sel ? "selected" : ""}" style=${pad} draggable="true"
+      @dragstart=${drag} @dragover=${(e: DragEvent) => this.#dragOver(dirName(n.path), e)} @drop=${(e: DragEvent) => this.#drop(dirName(n.path), e)}
+      @click=${() => ((this.selected = n.path), this.open(n.path))} @contextmenu=${(e: MouseEvent) => this.#menuFor(n.path, e)} title=${n.path}>
+      <span>${n.name}</span><button class="x" data-tip="Delete" @click=${(e: Event) => (e.stopPropagation(), this.deleteFile(n.path))}>×</button>
     </div>`;
   }
 
@@ -711,7 +982,7 @@ export class IdeApp extends LitElement implements IdeApi {
     if (!this.dialog) return nothing;
     return html`<div class="backdrop" @click=${(e: Event) => e.target === e.currentTarget && (this.dialog = false)}>
       <div class="dialog">
-        <h2>Project</h2>
+        <div class="row"><h2>Project</h2><span class="spacer"></span>${helpLink("projects", "More about projects")}</div>
         <form @submit=${(e: SubmitEvent) => this.#onWizard(e)}>
           <h3>New project</h3>
           <label>Template
@@ -745,33 +1016,47 @@ export class IdeApp extends LitElement implements IdeApi {
   render() {
     const booted = this.linuxState === "ready" || this.linuxState === "busy";
     const npmOff = !booted || this.linuxState === "busy" || !this.#bootedWisp;
-    const npmTitle = this.#bootedWisp ? "" : "Needs the network: click the Network button";
+    const npmTitle = !booted
+      ? "Boot Linux first"
+      : this.#bootedWisp ? "" : "Linux has no network: click the Network button";
     return html`
       <header>
         <strong>unkernel IDE</strong>
-        <button @click=${() => (this.dialog = true)}>Project…</button>
-        <button @click=${() => this.bundleFast()} ?disabled=${this.bundling}>Bundle (fast)</button>
-        <button @click=${() => this.bootLinux().catch(() => {})} ?disabled=${this.linuxState !== "off"}>Boot Linux</button>
-        <button @click=${() => this.npm("install").catch((e) => this.log(String(e)))} ?disabled=${npmOff} title=${npmTitle}>npm install</button>
-        <button @click=${() => this.npm("build").catch((e) => this.log(String(e)))} ?disabled=${npmOff} title=${npmTitle}>npm run build</button>
-        <button
-          @click=${() => (this.devState === "on" ? this.stopDevServer() : this.startDevServer().catch(() => {}))}
-          ?disabled=${!booted || this.devState === "starting" || (!this.#bootedWisp && this.devState === "off")}
-          title="Run vite dev in the guest and preview it"
-        >${this.devState === "on" ? "Stop vite dev" : this.devState === "starting" ? "Starting vite…" : "vite dev"}</button>
-        <button @click=${() => this.toggleMcp()} title="Expose the IDE as MCP tools through js-bridge-mcp (${MCP_HOST})">MCP: ${this.mcpState}</button>
+        ${tip("New project, or import one from GitHub or a zip", html`<button @click=${() => (this.dialog = true)}>Project…</button>`)}
+        ${tip(`Build in the page with esbuild, in well under a second (${MOD}+S)`, html`<button @click=${() => this.bundleFast()} ?disabled=${this.bundling}>Bundle (fast)</button>`)}
+        ${tip(this.linuxState === "off" ? "Start Alpine Linux in this tab, with a shell in the terminal" : "Linux is running",
+          html`<button @click=${() => this.bootLinux().catch(() => {})} ?disabled=${this.linuxState !== "off"}>Boot Linux</button>`)}
+        ${tip(npmTitle || "Install dependencies in Linux (the first time about 1.5 min)",
+          html`<button @click=${() => this.npm("install").catch((e) => this.log(String(e)))} ?disabled=${npmOff}>npm install</button>`)}
+        ${tip(npmTitle || "Run the build script in Linux (vite build)",
+          html`<button @click=${() => this.npm("build").catch((e) => this.log(String(e)))} ?disabled=${npmOff}>npm run build</button>`)}
+        ${tip(!booted ? "Boot Linux first" : !this.#bootedWisp ? npmTitle : "Run Vite's dev server in Linux and preview it, with hot reload",
+          html`<button
+            @click=${() => (this.devState === "on" ? this.stopDevServer() : this.startDevServer().catch(() => {}))}
+            ?disabled=${!booted || this.devState === "starting" || (!this.#bootedWisp && this.devState === "off")}
+          >${this.devState === "on" ? "Stop vite dev" : this.devState === "starting" ? "Starting vite…" : "vite dev"}</button>`)}
         <span class="status">${this.statusText}</span>
-        <button class="net ${this.netState}" @click=${() => ((this.netTest = ""), (this.netDialog = true))}
-          title="The Linux VM's internet access (needed for npm)">${this.#netLabel()}${this.#needsReboot ? " (reload to apply)" : ""}</button>
         <span class="spacer"></span>
         <span class="status">${this.diagSummary}</span>
+        ${tip("Let AI agents use this IDE through a local js-bridge-mcp server",
+          html`<button @click=${() => this.toggleMcp()}>MCP: ${this.mcpState}</button>`)}
+        ${tip("Linux's internet access, needed for npm. Click to set it up.",
+          html`<button class="net ${this.netState}" @click=${() => ((this.netTest = ""), (this.netDialog = true))}>${this.#netLabel()}${this.#needsReboot ? " (reload to apply)" : ""}</button>`)}
+        ${tip("Command palette (Shift Shift)", html`<button class="icon" @click=${() => this.palette()}>⌕</button>`)}
+        ${tip("Help (F1)", html`<button class="icon help-btn" @click=${() => showHelp()}>?</button>`, "left")}
       </header>
-      <aside>
+      <aside tabindex="0" class=${this.dropTarget === "" ? "drop" : ""} @keydown=${(e: KeyboardEvent) => this.#treeKey(e)}
+        @contextmenu=${(e: MouseEvent) => this.#menuFor(undefined, e)}
+        @dragover=${(e: DragEvent) => this.#dragOver("", e)} @dragleave=${(e: DragEvent) => e.target === e.currentTarget && (this.dropTarget = undefined)}
+        @drop=${(e: DragEvent) => this.#drop("", e)}>
         <div class="tree-tools">
           <span>Files</span>
-          <button title="New file" @click=${() => this.newFile()}>+</button>
+          <button data-tip="New file" @click=${() => this.newFile()}>+</button>
+          <button data-tip="New folder" @click=${() => this.newFolder()}>⊞</button>
+          <button data-tip="More: right-click the file area" @click=${(e: MouseEvent) => this.#menuFor(undefined, e)}>⋯</button>
         </div>
         ${this.#tree().children.map((c) => this.#renderNode(c, 0))}
+        <div class="tree-hint dim">Right-click for more. Drop files here to add them.</div>
       </aside>
       <main>
         <div class="pane-title">${this.current ?? ""}</div>
@@ -779,7 +1064,10 @@ export class IdeApp extends LitElement implements IdeApi {
       </main>
       <section class="preview">
         <div class="pane-title">Preview <span class="dim">${this.devState === "on" ? "guest vite dev" : "dist/"}</span>
-          <button @click=${() => this.reloadPreview()}>⟳</button></div>
+          <span class="spacer"></span>
+          <button data-tip="Reload the preview" @click=${() => this.reloadPreview()}>⟳</button>
+          <button data-tip="Pop out: open the preview in a new tab" @click=${() => this.popOutPreview()}>⧉</button>
+          ${helpLink("preview", "About the preview")}</div>
         <iframe id="preview"></iframe>
       </section>
       <footer>

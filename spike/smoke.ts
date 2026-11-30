@@ -11,6 +11,7 @@ const npm = process.argv.includes("--npm") || process.argv.includes("--dev");
 const projects = process.argv.includes("--projects");
 const dev = process.argv.includes("--dev");
 const mcp = process.argv.includes("--mcp");
+const ui = process.argv.includes("--ui");
 const ide = <T>(fn: string, ...args: unknown[]) =>
   page.evaluate(([fn, args]) => (window as any).ide[fn as string](...(args as unknown[])), [fn, args] as const) as Promise<T>;
 const previewHas = (text: string, timeout = 15_000) =>
@@ -68,6 +69,67 @@ await step("ts diagnostics", async () => {
   await page.waitForFunction(() => /TS: \d+ error/.test(document.body.textContent ?? ""), null, { timeout: 30_000 });
   console.log("    ", await page.locator("header .status").last().innerText());
 });
+
+if (ui) {
+  const paths = () => page.evaluate(() => (window as any).ide.project.paths() as string[]);
+  const menu = async (target: string | null, item: string) => {
+    if (target) await page.locator(`.node[data-path="${target}"]`).click({ button: "right" });
+    else await page.locator("aside .tree-tools button", { hasText: "⋯" }).click();
+    await page.locator(".ctx-item", { hasText: item }).first().click();
+  };
+  const answer = async (value: string) => {
+    await page.waitForSelector(".dialog.small input");
+    await page.fill(".dialog.small input", value);
+    await page.keyboard.press("Enter");
+  };
+  await step("context menu: duplicate, rename/move, delete", async () => {
+    await menu("/src/my-element.ts", "Duplicate");
+    await page.waitForFunction(() => (window as any).ide.project.read("/src/my-element copy.ts") !== undefined);
+    await menu("/src/my-element copy.ts", "Rename");
+    await answer("/src/components/el.ts");
+    await page.waitForFunction(() => (window as any).ide.project.read("/src/components/el.ts") !== undefined);
+    await page.locator('.node[data-path="/src/components/el.ts"]').click();
+    await page.keyboard.press("Delete");
+    await page.locator(".dialog.small button.danger").click();
+    await page.waitForFunction(() => (window as any).ide.project.read("/src/components/el.ts") === undefined);
+    console.log("     files:", (await paths()).filter((p) => !p.startsWith("/dist")).join(" "));
+  });
+  await step("new folder + new file in it", async () => {
+    await menu(null, "New folder");
+    await answer("widgets");
+    await menu("/widgets", "New file");
+    await answer("w.ts");
+    await page.waitForFunction(() => (window as any).ide.project.read("/widgets/w.ts") !== undefined);
+    console.log("     editor:", await page.locator("main .pane-title").innerText());
+  });
+  await step("palette (Shift Shift)", async () => {
+    await page.locator(".cm-content").click();
+    await page.keyboard.press("Shift");
+    await page.keyboard.press("Shift");
+    await page.waitForSelector(".palette");
+    await page.keyboard.type("myel");
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => document.querySelector("main .pane-title")?.textContent?.includes("my-element.ts"));
+    await page.keyboard.press("Shift");
+    await page.keyboard.press("Shift");
+    await page.keyboard.type("bundle");
+    await page.keyboard.press("Enter");
+    await waitLog(/esbuild \S+: \d+ files[^]*esbuild \S+: \d+ files/);
+  });
+  // Playwright's Firefox leaves a popup of a COOP page at about:blank, so this runs in Chrome and WebKit only.
+  if (which !== "firefox") await step("pop-out preview follows the IDE", async () => {
+    const [pop] = await Promise.all([page.waitForEvent("popup"), page.click("button:has-text('⧉')")]);
+    await pop.waitForFunction(() => document.querySelector("my-element")?.shadowRoot?.textContent?.includes("Clicked"), null, { timeout: 15_000 });
+    await page.evaluate(() => {
+      const p = (window as any).ide.project;
+      p.write("/src/my-element.ts", p.readText("/src/my-element.ts").replace(/(Hello|Howdy),/, "Popped,"));
+    });
+    await page.click("text=Bundle (fast)");
+    await pop.waitForFunction(() => document.querySelector("my-element")?.shadowRoot?.textContent?.includes("Popped"), null, { timeout: 15_000 });
+    console.log("     pop-out tab:", pop.url());
+    await pop.close();
+  });
+}
 
 if (linux) {
   await step("boot linux", async () => {

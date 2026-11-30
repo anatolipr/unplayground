@@ -10,6 +10,16 @@ const TYPES: Record<string, string> = {
   map: "application/json", woff2: "font/woff2", woff: "font/woff",
 };
 
+/**
+ * A popped-out preview (a top-level tab, not the iframe) reloads when the
+ * IDE reloads its preview (BroadcastChannel "unkernel-ide-preview").
+ */
+export const POPOUT_RELOAD = `<script>if (top === self) new BroadcastChannel("unkernel-ide-preview").onmessage = (e) => e.data === "reload" && location.reload();</script>`;
+
+export function withPopOutReload(html: string): string {
+  return /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (m) => m + POPOUT_RELOAD) : POPOUT_RELOAD + html;
+}
+
 export type PreviewSource = { fetch(pathAndQuery: string, req: SwRequest): Promise<Response> } | undefined;
 
 export function servePreview(project: ProjectFs, source: () => PreviewSource) {
@@ -35,7 +45,8 @@ export function servePreview(project: ProjectFs, source: () => PreviewSource) {
       return;
     }
     const type = TYPES[rel.split(".").pop()?.toLowerCase() ?? ""] ?? "application/octet-stream";
-    const body = typeof data === "string" ? data : data.slice().buffer;
+    let body: string | ArrayBuffer = typeof data === "string" ? data : data.slice().buffer;
+    if (type === "text/html" && typeof body === "string") body = withPopOutReload(body);
     reply({ status: 200, headers: [["content-type", type]], body }, typeof body === "string" ? [] : [body]);
   });
   navigator.serviceWorker.startMessages();

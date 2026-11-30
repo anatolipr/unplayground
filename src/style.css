@@ -122,3 +122,80 @@ button.net.off, button.net.unreachable { color: var(--hint); border-color: var(-
 .cmd code { flex: 1; }
 .dialog > p { margin: 0; line-height: 1.45; }
 .dialog > div.row { display: flex; border-top: 0; padding-top: 0; }
+
+/* --- tooltips: <span class="tip" data-tip="…"> (works on disabled buttons too) --- */
+[data-tip] { position: relative; }
+.tip { display: inline-flex; }
+[data-tip]:hover::after {
+  content: attr(data-tip);
+  position: absolute; top: calc(100% + 6px); left: 50%; transform: translateX(-50%);
+  z-index: 50; width: max-content; max-width: 280px; white-space: normal; text-align: left;
+  padding: 6px 9px; border-radius: 6px; font: 12px/1.35 system-ui, sans-serif; font-weight: normal;
+  background: var(--tip-bg); color: var(--tip-fg); box-shadow: 0 4px 14px #0004;
+  pointer-events: none; animation: tip-in 0.12s 0.35s both;
+}
+.tip.left[data-tip]:hover::after, header .tip:last-child[data-tip]:hover::after { left: auto; right: 0; transform: none; }
+aside [data-tip]:hover::after { left: 0; transform: none; }
+@keyframes tip-in { from { opacity: 0; } to { opacity: 1; } }
+:root { --tip-bg: #1f2328; --tip-fg: #f6f8fa; --danger: #cf222e; --menu-bg: #ffffff; --sel: #2f6feb; }
+@media (prefers-color-scheme: dark) { :root { --tip-bg: #f0f2f5; --tip-fg: #1e2127; --danger: #e06c75; --menu-bg: #2c313a; --sel: #3d6fd8; } }
+
+header button.icon { padding: 4px 8px; min-width: 28px; }
+header .help-btn { border-radius: 50%; font-weight: 600; }
+button.q {
+  width: 20px; height: 20px; padding: 0; border-radius: 50%; font-size: 12px; font-weight: 600;
+  display: inline-grid; place-items: center; color: var(--dim);
+}
+button.primary { background: var(--sel); border-color: var(--sel); color: #fff; }
+button.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+
+/* --- file tree --- */
+aside { outline: none; display: flex; flex-direction: column; }
+aside.drop, .node.drop { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+.node .twisty { width: 12px; display: inline-block; color: var(--dim); }
+.node.selected { outline: 1px solid var(--accent); outline-offset: -1px; }
+aside:not(:focus-within) .node.selected { outline-color: var(--line); }
+.tree-hint { margin-top: auto; padding: 10px 8px; font-size: 11px; }
+
+/* --- context menu --- */
+.ctx {
+  position: fixed; z-index: 1000; min-width: 210px; padding: 4px; border-radius: 8px;
+  background: var(--menu-bg); color: var(--fg); border: 1px solid var(--line); box-shadow: 0 6px 24px #0005;
+  font: 13px system-ui, sans-serif; user-select: none;
+}
+.ctx-item { display: flex; justify-content: space-between; gap: 24px; padding: 5px 10px; border-radius: 4px; cursor: default; white-space: nowrap; }
+.ctx-item.active { background: var(--sel); color: #fff; }
+.ctx-item.danger:not(.active) { color: var(--danger); }
+.ctx-item.disabled { opacity: 0.4; pointer-events: none; }
+.ctx-sc { opacity: 0.6; font-size: 12px; }
+.ctx-sep { height: 1px; margin: 4px 6px; background: var(--line); }
+
+/* --- small dialogs, palette, help --- */
+.dialog.small { width: min(440px, 92vw); }
+.dialog.small form { border-top: 0; padding-top: 0; }
+.dialog .err { color: var(--danger); min-height: 1em; font-size: 12px; }
+.backdrop.top { align-items: start; padding-top: 12vh; }
+.palette {
+  width: min(620px, 92vw); background: var(--menu-bg); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 12px 40px #0006; overflow: hidden;
+}
+.palette input { width: 100%; padding: 12px 14px; font: 15px system-ui, sans-serif; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--fg); outline: none; }
+.pal-list { max-height: 50vh; overflow: auto; padding: 4px; }
+.pal-group { padding: 6px 10px 2px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--dim); }
+.pal-item { display: flex; justify-content: space-between; gap: 16px; padding: 6px 10px; border-radius: 6px; cursor: default; }
+.pal-item.active { background: var(--sel); color: #fff; }
+.pal-item.active .dim { color: #ffffffbb; }
+.pal-empty { padding: 10px; }
+.dialog.help { width: min(820px, 94vw); grid-template-columns: 190px 1fr; display: grid; gap: 0; padding: 0; overflow: hidden; }
+.dialog.help nav { display: flex; flex-direction: column; gap: 2px; padding: 12px 8px; background: var(--bg); border-right: 1px solid var(--line); }
+.dialog.help nav button { text-align: left; border: 0; background: none; padding: 6px 10px; }
+.dialog.help nav button.on { background: var(--sel); color: #fff; }
+.dialog.help article { padding: 16px 22px; overflow: auto; max-height: 80vh; line-height: 1.5; }
+.dialog.help article h2 { margin-top: 0; }
+.dialog.help article > div.row { border-top: 0; }
+kbd { font: 12px ui-monospace, Menlo, monospace; padding: 1px 5px; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; background: var(--input); }
+table.keys td { padding: 4px 12px 4px 0; }
+.dialog .row h2 { margin: 0; }
+.dialog > div.row:first-child { padding-top: 0; }
+.node .twisty { flex: 0 0 14px; }
+.pane-title button { min-width: 26px; }

@@ -18,7 +18,9 @@ export interface IdeApi {
     read(p: string): FileData | undefined;
     write(p: string, d: FileData, origin?: string): void;
     delete(p: string, origin?: string): void;
+    rename(from: string, to: string, origin?: string): number;
   };
+  openFile(path: string): void;
   bundleFast(): Promise<{ ok: boolean; ms: number; messages: string[]; outputs?: Record<string, unknown> }>;
   bootLinux(): Promise<void>;
   runInGuest(cmd: string, opts: { root?: boolean; timeoutMs?: number }): Promise<{ exitCode: number; output: string }>;
@@ -53,27 +55,105 @@ const ro = { readOnlyHint: true };
 function registerTools(bus: Bus, ide: IdeApi) {
   const t = bus.registerTool.bind(bus);
   t("status", () => ide.status(), { description: "IDE state: Linux, dev server, network, current file, file count.", annotations: ro });
-  t("list_files", ({ prefix }: { prefix?: string }) => ide.project.paths().filter((p) => !prefix || p.startsWith(prefix)), {
-    description: "List project file paths (absolute, e.g. /src/main.ts). node_modules is not part of the project.",
-    params: { prefix: { type: "string", optional: true, description: "Only paths starting with this, e.g. /src/" } },
+  // Files. Paths are absolute ("/src/main.ts"); a missing leading "/" is added.
+  // node_modules is not part of the project (it lives in the guest).
+  const norm = (p: string) => (p.startsWith("/") ? p : "/" + p);
+  const text = (path: string) => {
+    const d = ide.project.read(norm(path));
+    if (d === undefined) throw new Error(`no such file: ${path}`);
+    if (typeof d !== "string") throw new Error(`${path} is binary (${d.length} bytes)`);
+    return d;
+  };
+  t("list_files", ({ prefix, sizes }: { prefix?: string; sizes?: boolean }) => {
+    const paths = ide.project.paths().filter((p) => !prefix || p.startsWith(norm(prefix)));
+    if (!sizes) return paths.join("\n");
+    return paths.map((p) => `${p}\t${ide.project.read(p)!.length}`).join("\n");
+  }, {
+    description: "Project file paths, one per line.",
+    params: {
+      prefix: { type: "string", optional: true, description: "e.g. /src/" },
+      sizes: { type: "boolean", optional: true, description: "Append a tab and the size" },
+    },
     annotations: ro,
   });
-  t("read_file", ({ path }: { path: string }) => {
-    const d = ide.project.read(path);
-    if (d === undefined) throw new Error(`no such file: ${path}`);
-    return typeof d === "string" ? d : `(binary, ${d.length} bytes)`;
-  }, { description: "Read a project file as text.", params: { path: { type: "string" } }, annotations: ro });
-  t("write_file", ({ path, content }: { path: string; content: string }) => {
-    ide.project.write(path.startsWith("/") ? path : "/" + path, content, "mcp");
-    return { ok: true, path };
+  t("read_file", ({ path, from, to }: { path: string; from?: number; to?: number }) => {
+    const all = text(path);
+    if (from === undefined && to === undefined) return all;
+    const lines = all.split("\n");
+    const a = Math.max(1, from ?? 1), b = Math.min(lines.length, to ?? lines.length);
+    return lines.slice(a - 1, b).map((l, i) => `${a + i}\t${l}`).join("\n");
   }, {
-    description: "Create or replace a project file. The guest's /work sees it at once. Call bundle (or reload_preview with the dev server) to see the result.",
+    description: "Read a text file. With from/to: only those lines (1-based), numbered.",
+    params: {
+      path: { type: "string" },
+      from: { type: "number", optional: true },
+      to: { type: "number", optional: true },
+    },
+    annotations: ro,
+  });
+  t("write_file", ({ path, content }: { path: string; content: string }) => {
+    const existed = ide.project.read(norm(path)) !== undefined;
+    ide.project.write(norm(path), content, "mcp");
+    return existed ? "replaced" : "created";
+  }, {
+    description: "Create or replace a file (directories are implicit). The guest's /work sees it at once.",
     params: { path: { type: "string" }, content: { type: "string" } },
   });
-  t("delete_file", ({ path }: { path: string }) => (ide.project.delete(path, "mcp"), { ok: true }), {
-    description: "Delete a project file or directory.",
+  t("edit_file", ({ path, old, new: replacement, all }: { path: string; old: string; new: string; all?: boolean }) => {
+    const src = text(path);
+    const count = src.split(old).length - 1;
+    if (!count) throw new Error("old text not found");
+    if (count > 1 && !all) throw new Error(`old text found ${count} times: make it unique, or pass all: true`);
+    ide.project.write(norm(path), all ? src.split(old).join(replacement) : src.replace(old, () => replacement), "mcp");
+    return `replaced ${all ? count : 1}`;
+  }, {
+    description: "Replace exact text in a file (cheaper than write_file). Fails unless old is unique, or all is true.",
+    params: {
+      path: { type: "string" },
+      old: { type: "string", description: "Exact text, whitespace included" },
+      new: { type: "string" },
+      all: { type: "boolean", optional: true },
+    },
+  });
+  t("move_file", ({ from, to }: { from: string; to: string }) => `moved ${ide.project.rename(norm(from), norm(to), "mcp")} file(s)`, {
+    description: "Rename or move a file or directory.",
+    params: { from: { type: "string" }, to: { type: "string" } },
+  });
+  t("delete_file", ({ path }: { path: string }) => {
+    const n = ide.project.paths().filter((p) => p === norm(path) || p.startsWith(norm(path) + "/")).length;
+    if (!n) throw new Error(`no such file or directory: ${path}`);
+    ide.project.delete(norm(path), "mcp");
+    return `deleted ${n} file(s)`;
+  }, {
+    description: "Delete a file or directory.",
     params: { path: { type: "string" } },
     annotations: { destructiveHint: true },
+  });
+  t("search_files", ({ query, regex, prefix }: { query: string; regex?: boolean; prefix?: string }) => {
+    const re = regex ? new RegExp(query) : undefined;
+    const out: string[] = [];
+    for (const p of ide.project.paths()) {
+      if (prefix && !p.startsWith(norm(prefix))) continue;
+      if (p.startsWith("/dist/")) continue;
+      const d = ide.project.read(p);
+      if (typeof d !== "string") continue;
+      d.split("\n").forEach((l, i) => {
+        if (out.length < 100 && (re ? re.test(l) : l.includes(query))) out.push(`${p}:${i + 1}: ${l.trim().slice(0, 200)}`);
+      });
+    }
+    return out.length ? out.join("\n") + (out.length === 100 ? "\n(first 100 matches)" : "") : "no matches";
+  }, {
+    description: "Find text in project files (dist/ skipped). Returns path:line: text, at most 100.",
+    params: {
+      query: { type: "string" },
+      regex: { type: "boolean", optional: true },
+      prefix: { type: "string", optional: true },
+    },
+    annotations: ro,
+  });
+  t("open_file", ({ path }: { path: string }) => (ide.openFile(norm(path)), "opened"), {
+    description: "Show a file in the IDE's editor (for the user).",
+    params: { path: { type: "string" } },
   });
   t("bundle", async () => {
     const r = await ide.bundleFast();
