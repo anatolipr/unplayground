@@ -44,6 +44,8 @@ export interface IdeApi {
   stopApp(): Promise<void>;
   setRuntime(rt: RuntimeId, ask?: boolean): Promise<void>;
   generateProject(source: GenSource, options: Record<string, unknown>): Promise<number>;
+  run(): Promise<{ ok: boolean; step?: string; error?: string; hint?: string }>;
+  stopAll(): Promise<void>;
 }
 
 type Bus = {
@@ -188,6 +190,10 @@ function registerTools(bus: Bus, ide: IdeApi) {
     },
   });
   // Generic tools: the same for every language. The runtime decides what an action does.
+  t("run_project", () => ide.run(), {
+    description: "The IDE's ▶ Run: boot Linux, install the language and dependencies, build, then start the server (the preview shows it) or run the program (output in get_log). Steps with nothing to do pass quickly. Returns ok, or the failed step with the decisive error line and a hint. Start here.",
+  });
+  t("stop", async () => (await ide.stopAll(), ide.status()), { description: "The IDE's ■ Stop: stop what Run is doing and the server." });
   t("list_actions", () => ide.listActions(), {
     description: "What this project can do: its runtime (node, python, java), its actions (id, label, shell command) and its app server (the preview's). Call before run_action.",
     annotations: ro,

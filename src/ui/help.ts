@@ -9,7 +9,12 @@ const TOPICS: { id: string; title: string; body: TemplateResult }[] = [
   {
     id: "overview",
     title: "What is this?",
-    body: html`<p>An IDE that runs entirely in this tab: Node (Vite) projects, and also Python and Java (see "Python, Java and Node"). For Node there are two ways to build:</p>
+    body: html`<p>An IDE that runs entirely in this tab: Node (Vite) projects, and also Python and Java (see "Python, Java and Node").</p>
+      <p><strong>Press ▶ Run.</strong> It does every step in order: boots Linux, installs the language and the dependencies, builds,
+        then starts the server (the preview shows it) or runs the program (its output is in the build log). The steps show next to
+        the button; a step with nothing to do passes in a moment. If a step fails, a box says which one, shows the decisive error line
+        and what to do. <strong>■ Stop</strong> stops it; <strong>More ▾</strong> has the single steps.</p>
+      <p>For Node there are two ways to build:</p>
       <ul>
         <li><strong>Bundle (fast)</strong>: esbuild inside the page. It takes well under a second and needs no setup. It cannot run Vite plugins.</li>
         <li><strong>Linux</strong>: a real Alpine Linux, running in WebAssembly (unkernel). It runs the real <code>npm install</code>,

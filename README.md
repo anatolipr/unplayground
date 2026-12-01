@@ -50,6 +50,7 @@ The IDE follows the OS light or dark setting (editor: One Dark or the default li
 | **Project…** | A dialog with three parts. **New project** is a wizard: template, name, strict TS, and an option to make the generated app register its own MCP tools. **Public GitHub repository** takes `owner/repo`, `owner/repo#branch`, or a `github.com/…/tree/REF/sub/dir` URL. **Zip file** imports an uploaded zip; you can also drop one onto the IDE. Each of them replaces the project. |
 | **MCP: off** | Loads js-bridge-mcp's client from `http://localhost:8766` (`?mcp=URL` changes it, and the `?mcp` parameter also connects on load), registers the IDE's tools, and connects as `playground`. |
 
+| **▶ Run** | Every step in order: boot Linux, install the language and dependencies, build, start the server (preview) or run the program (log). Steps show next to the button; a failure opens a box with the failed step, the decisive error line and a hint. **■ Stop** stops it, **Test** runs the tests, **More ▾** has the single steps (Bundle (fast), npm install, mvn package…). |
 | **Node · Python · Java** | The project's language. The toolbar, the palette and the MCP tools follow it. A Python or Java template sets it; otherwise it follows the files (`package.json`, `requirements.txt`/`manage.py`/`*.py`, `pom.xml`/`*.java`). See "Python and Java" below. |
 
 The panes are resizable: drag the lines between them (double-click a line to reset it). The sizes are kept in this browser.

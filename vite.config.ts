@@ -1,6 +1,6 @@
 import { defineConfig, type Plugin } from "vite";
 import { MIRROR_ALLOWED } from "./src/guest-scripts";
-import { proxyInitializr, proxyMaven, proxyPypi } from "./src/package-proxy";
+import { proxyInitializr, proxyMaven, proxyPypi, proxyPypiFiles } from "./src/package-proxy";
 
 /** Dev twin of functions/mirror/[[path]].ts: /mirror/<path> from dl-cdn.alpinelinux.org. */
 const alpineMirror = (): Plugin => ({
@@ -25,6 +25,7 @@ const packageProxies = (): Plugin => ({
       res.writeHead(r.status, Object.fromEntries(r.headers));
       res.end(Buffer.from(await r.arrayBuffer()));
     };
+    server.middlewares.use("/pypi-files", async (req, res) => send(res, await proxyPypiFiles((req.url ?? "/").split("?")[0])));
     server.middlewares.use("/pypi", async (req, res) => send(res, await proxyPypi((req.url ?? "/").split("?")[0], req.headers.accept)));
     server.middlewares.use("/maven", async (req, res) => send(res, await proxyMaven((req.url ?? "/").split("?")[0])));
     server.middlewares.use("/initializr", async (req, res) => send(res, await proxyInitializr(req.url ?? "/", req.headers.accept)));

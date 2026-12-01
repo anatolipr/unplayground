@@ -41,7 +41,8 @@ export const INSTALL_NODE_WRAPPER =
  */
 export const USE_HTTP_SOURCES = [
   "sed -i 's#^https://dl-cdn.alpinelinux.org#http://dl-cdn.alpinelinux.org#' /etc/apk/repositories",
-  "printf 'registry=http://registry.npmjs.org/\\n' > /etc/npmrc",
+  // fetch-retries: one failed request in the browser (a dropped connection) otherwise ends npm install.
+  "printf 'registry=http://registry.npmjs.org/\\nfetch-retries=5\\nfetch-retry-mintimeout=2000\\nfetch-retry-maxtimeout=20000\\n' > /etc/npmrc",
   "mkdir -p /usr/etc && cp /etc/npmrc /usr/etc/npmrc",
 ].join(" && ");
 
@@ -60,14 +61,14 @@ export const MIRROR_ALLOWED = /^\/alpine\/(v\d+\.\d+|edge)\/(main|community)\/(a
 
 /**
  * unkernel net routes for pip and Maven, next to packageRoutes(). `origin` is
- * the site that serves /pypi/ and /maven/ (src/package-proxy.ts). PyPI's
- * files host sends CORS headers, so the page fetches it directly.
+ * the site that serves /pypi/, /pypi-files/ and /maven/ (src/package-proxy.ts).
  */
 export function languageRoutes(origin: string): Record<string, string> {
   const o = origin.replace(/\/+$/, "");
   return {
     "pypi.org": `${o}/pypi`,
-    "files.pythonhosted.org": "https://files.pythonhosted.org",
+    // Same-origin, not the CORS host itself: see proxyPypiFiles (package-proxy.ts).
+    "files.pythonhosted.org": `${o}/pypi-files`,
     "repo.maven.apache.org": `${o}/maven`,
     "repo1.maven.org": `${o}/maven`,
   };

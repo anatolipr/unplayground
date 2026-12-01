@@ -22,7 +22,7 @@ import { deepText, type PreviewSource } from "./preview";
 import type { FileData, ProjectFs } from "./project-fs";
 import { seed } from "./seed";
 import { generate, TEMPLATES, type TemplateId } from "./templates";
-import { actionsFor, appFor, detectRuntime, RUNTIME_IDS, RUNTIMES, type Action, type ProjectView, type RuntimeId } from "./runtimes";
+import { actionsFor, appFor, detectRuntime, explainFailure, runPlan, RUNTIME_IDS, RUNTIMES, type Action, type ProjectView, type RunStep, type RuntimeId } from "./runtimes";
 import { Splitter } from "./ui/splitter";
 import { generate as runGenerator, generatorOptions, type GenSource, type MicronautOptions, type SpringOptions } from "./generators";
 import { resolveTsconfig } from "./bundler-core";
@@ -59,6 +59,8 @@ const NOT_SOURCE = /^\/(dist|node_modules)\//;
 /** Java build output stays in the guest (jars are large). */
 const JAVA_OUTPUT = /^\/(target|out)(\/|$)/;
 const secs = (t0: number) => `${((performance.now() - t0) / 1000).toFixed(1)} s`;
+/** "8 s", "2 min 05 s". */
+const fmtMs = (ms: number) => (ms < 60_000 ? `${Math.round(ms / 1000)} s` : `${Math.floor(ms / 60_000)} min ${String(Math.round((ms % 60_000) / 1000)).padStart(2, "0")} s`);
 
 // No decorators here: reactive state is declared with `static properties`
 // and `declare`, which works with any class-field semantics.
@@ -94,7 +96,15 @@ export class IdeApp extends LitElement implements IdeApi {
     genPicked: { state: true },
     genFilter: { state: true },
     genStatus: { state: true },
+    runSteps: { state: true },
+    runError: { state: true },
+    running: { state: true },
   };
+  /** Run (the toolbar's main button): its steps and how far it got; the last failure, explained. */
+  declare private runSteps: { id: string; label: string; state: "todo" | "run" | "ok" | "fail"; hint?: string; ms?: number }[];
+  declare private runError: { step: string; line: string; hint: string } | undefined;
+  declare private running: boolean;
+  #runAbort: AbortController | undefined;
   /** The project dialog's "Generate" section: source, its options (fetched), picked dependencies/features. */
   declare private genSource: GenSource;
   declare private genOptions: Partial<Record<GenSource, unknown>>;
@@ -177,6 +187,8 @@ export class IdeApp extends LitElement implements IdeApi {
     this.genPicked = new Set();
     this.genFilter = "";
     this.genStatus = "";
+    this.runSteps = [];
+    this.running = false;
   }
 
   protected createRenderRoot() {
@@ -503,6 +515,8 @@ export class IdeApp extends LitElement implements IdeApi {
     const booted = this.linuxState === "ready" || this.linuxState === "busy";
     const cmd = (id: string, label: string, run: () => unknown, detail?: string): PaletteItem => ({ id, label, run, detail, group: "Command" });
     const items: PaletteItem[] = [
+      cmd("run", "▶ Run (install, build, start)", () => void this.run(), "main"),
+      cmd("stop", "■ Stop", () => this.stopAll(), "main"),
       ...(this.runtime === "node"
         ? [
             cmd("bundle", "Bundle (fast)", () => this.bundleFast(), `${MOD}+S`),
@@ -804,6 +818,148 @@ export class IdeApp extends LitElement implements IdeApi {
     return this.#appRunning() || this.appState === "starting" ? this.stopApp() : this.startApp().catch(() => {});
   }
 
+  // --- Run: every step in order ------------------------------------------------------
+
+  /** A short fingerprint of package.json, to know when node_modules needs npm install again. */
+  #pkgStamp() {
+    const s = this.project.readText("/package.json") ?? "";
+    let h = 5381;
+    for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+    return `${s.length}-${h}`;
+  }
+
+  /**
+   * The toolbar's ▶ Run: boot Linux, install the language and the
+   * dependencies, build, then start the server (preview) or run the
+   * program (log). Steps with nothing to do pass quickly. Resolves with
+   * where it stopped; the error box explains a failure.
+   */
+  async run(): Promise<{ ok: boolean; step?: string; error?: string; hint?: string }> {
+    if (this.running) return { ok: false, error: "Run is already going" };
+    this.running = true;
+    this.runError = undefined;
+    const abort = (this.#runAbort = new AbortController());
+    const rt = this.runtime;
+    const view = this.#view();
+    const plan = rt === "node" ? undefined : runPlan(rt, view);
+    const label = RUNTIMES[rt].label;
+    type Step = RunStep & { exec: () => Promise<{ code: number; output: string }> };
+    let output = "";
+    const out = (t: string) => {
+      output += t;
+      this.log(t, false);
+    };
+    const ok = { code: 0, output: "" };
+    const guest = (cmd: string) => async () => ({ code: await this.#linux!.run(cmd, out, { signal: abort.signal }), output });
+    const steps: Step[] = [
+      { id: "linux", label: "Linux", exec: async () => (await this.bootLinux(), ok) },
+    ];
+    if (rt === "node") {
+      steps.push(
+        { id: "install", label: "npm install", hint: "Installs package.json's dependencies (about 1.5 min the first time; kept in this browser).", exec: async () => {
+          const key = `unkernel-ide.npm-stamp.${this.project.id}`;
+          if ((await this.#linux!.hasNodeModules()) && localStorage.getItem(key) === this.#pkgStamp()) return (out("node_modules is up to date.\n"), ok);
+          const code = await this.npm("install");
+          if (code === 0) localStorage.setItem(key, this.#pkgStamp());
+          return { code, output: this.logText().slice(-4000) };
+        } },
+        { id: "app", label: "vite dev", hint: "Vite's dev server in Linux; the preview shows it, with hot reload.", exec: async () => {
+          if (this.devState === "on") return (await this.reloadPreview(), ok);
+          await this.startDevServer();
+          return ok;
+        } },
+      );
+    } else {
+      steps.push({ id: "packages", label: label, hint: `Installs ${RUNTIMES[rt].packages(view).join(" ")} with apk the first time; this browser keeps it.`,
+        exec: async () => ({ code: await this.#linux!.ensurePackages(RUNTIMES[rt].packages(view), RUNTIMES[rt].community, out, abort.signal), output }) });
+      for (const s of plan!.steps) steps.push({ ...s, exec: guest(s.cmd!) });
+      if (plan!.app) {
+        const app = plan!.app;
+        steps.push({ id: "app", label: `Start ${app.label}`, hint: `Runs ${app.label} on port ${app.port}; the preview shows it.`, exec: async () => {
+          if (this.appState !== "off") await this.stopApp();
+          await this.startApp();
+          return ok;
+        } });
+      } else if (plan!.finalCmd) {
+        steps.push({ ...plan!.finalCmd, hint: "Runs the program; its output is in the build log.", exec: guest(plan!.finalCmd.cmd!) });
+      }
+    }
+    this.runSteps = steps.map((s) => ({ id: s.id, label: s.label, state: "todo", hint: s.hint }));
+    let started = 0;
+    const mark = (id: string, state: "run" | "ok" | "fail") => {
+      if (state === "run") started = performance.now();
+      const ms = state === "run" ? undefined : performance.now() - started;
+      this.runSteps = this.runSteps.map((s) => (s.id === id ? { ...s, state, ms } : s));
+    };
+    if (rt !== "node") void this.reloadPreview(); // the "Starting…" page
+    this.log(`▶ Run (${label}): ${steps.map((s) => s.label).join(" → ")}`);
+    const t0 = performance.now();
+    try {
+      for (const s of steps) {
+        if (abort.signal.aborted) throw new Error("stopped");
+        mark(s.id, "run");
+        output = "";
+        let r: { code: number; output: string };
+        try {
+          r = await s.exec();
+        } catch (e) {
+          r = { code: 1, output: `${output}\n${(e as Error).message}` };
+        }
+        if (abort.signal.aborted) {
+          mark(s.id, "fail");
+          this.runError = { step: s.label, line: "Stopped.", hint: "Press ▶ Run to start again; finished steps are kept." };
+          return { ok: false, step: s.id, error: "stopped" };
+        }
+        if (r.code !== 0) {
+          mark(s.id, "fail");
+          const why = explainFailure(r.output, r.code);
+          this.runError = { step: s.label, ...why };
+          this.log(`✗ ${s.label} failed (exit ${r.code}): ${why.line}`);
+          return { ok: false, step: s.id, error: why.line, hint: why.hint };
+        }
+        mark(s.id, "ok");
+      }
+      this.log(`✓ Run done in ${secs(t0)}`);
+      return { ok: true };
+    } finally {
+      this.running = false;
+      this.#runAbort = undefined;
+      // The status page shows the result (done or failed) unless the app's server took over the preview.
+      if (rt !== "node" && this.appState !== "on") void this.reloadPreview();
+    }
+  }
+
+  /** ■ Stop: the step that is running, and the server. */
+  async stopAll() {
+    this.#runAbort?.abort();
+    if (this.appState !== "off") await this.stopApp().catch(() => {});
+    if (this.devState !== "off") await this.stopDevServer().catch(() => {});
+  }
+
+  /** What the preview shows for Python/Java while nothing serves it: what to press, or Run's progress. */
+  #statusPage(): Response {
+    const esc = (s: string) => s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]!);
+    const app = appFor(this.runtime, this.#view());
+    const what = app ? `${app.label} (port ${app.port})` : "the program (its output goes to the build log)";
+    const icon = { todo: "○", run: "◌", ok: "✓", fail: "✗" } as const;
+    const steps = this.runSteps.length
+      ? `<ol>${this.runSteps.map((s) => `<li class="${s.state}"><b>${icon[s.state]}</b> ${esc(s.label)}${s.state === "run" && s.hint ? `<div class="h">${esc(s.hint)}</div>` : ""}</li>`).join("")}</ol>`
+      : "";
+    const body = this.runError
+      ? `<h1>✗ ${esc(this.runError.step)} failed</h1><pre>${esc(this.runError.line)}</pre><p>${esc(this.runError.hint)}</p>${steps}`
+      : this.running
+        ? `<h1>Starting ${esc(what)}…</h1>${steps}<p class="h">The build log (bottom right) shows the details.</p>`
+        : this.runSteps.length && this.runSteps.every((s) => s.state === "ok")
+          ? `<h1>✓ Done</h1>${steps}<p>The program's output is in the build log (bottom right). Press <b>▶ Run</b> to run it again.</p>`
+        : `<h1>${esc(RUNTIMES[this.runtime].label)} project</h1><p>Press <b>▶ Run</b> in the toolbar to start ${esc(what)}.</p><p class="h">Run installs what is needed and builds first. The first run takes longest; later runs reuse everything.</p>`;
+    const html = `<!doctype html><meta charset="utf-8">${this.running ? `<meta http-equiv="refresh" content="2">` : ""}<style>
+      body{font:15px system-ui,sans-serif;margin:32px;color:#333;max-width:620px}h1{font-size:20px}ol{list-style:none;padding:0}li{padding:4px 0}
+      li.ok b{color:#2a7}li.fail b{color:#c33}li.run{font-weight:600}li.run b{display:inline-block;animation:s 1s linear infinite}.h{color:#777;font-weight:normal;font-size:13px;margin:2px 0 0 22px}
+      pre{background:#f4f4f4;padding:10px;white-space:pre-wrap}@keyframes s{to{transform:rotate(360deg)}}
+      @media(prefers-color-scheme:dark){body{background:#1e2127;color:#ddd}pre{background:#2c313a}}</style>${body}`;
+    return new Response(html, { headers: { "content-type": "text/html" } });
+  }
+
   // --- Linux path ------------------------------------------------------------------
 
   /** Like StackBlitz: Linux boots by itself, and a project with package.json and no cached node_modules gets npm install. */
@@ -939,6 +1095,11 @@ export class IdeApp extends LitElement implements IdeApi {
   /** Where /preview/* comes from: the guest's Vite while it runs, else dist/ (undefined). */
   previewSource(): PreviewSource {
     if (this.appState === "on" && this.#app) return { fetch: (p, req) => this.#app!.fetch(p, req) };
+    // Python/Java with no server yet: what to do, or Run's progress (not a 404).
+    if (this.runtime !== "node" && this.devState !== "on") {
+      const rel = (p: string) => p.replace(/^\/preview\/?/, "").split("?")[0];
+      return { fetch: async (p) => (rel(p) === "" || rel(p) === "index.html" ? this.#statusPage() : new Response("", { status: 404 })) };
+    }
     return this.devState === "on" && this.#dev ? { fetch: (p) => this.#dev!.fetch(p) } : undefined;
   }
 
@@ -1438,50 +1599,70 @@ export class IdeApp extends LitElement implements IdeApi {
       >${RUNTIMES[r].label}${view && r !== current && RUNTIMES[r].detect(view) ? html`<span class="detected" title="This project has ${RUNTIMES[r].label} files">●</span>` : nothing}</button>`)}</span>`;
   }
 
-  /** The toolbar's Node buttons: the original ones. */
-  #renderNodeTools(booted: boolean, npmOff: boolean, npmTitle: string) {
-    return html`
-        ${tip(`Build in the page with esbuild, in well under a second (${MOD}+S)`, html`<button @click=${() => this.bundleFast()} ?disabled=${this.bundling}>Bundle (fast)</button>`)}
-        ${tip(this.linuxState === "off" ? "Start Alpine Linux in this tab, with a shell in the terminal" : "Linux is running",
-          html`<button @click=${() => this.bootLinux().catch(() => {})} ?disabled=${this.linuxState !== "off"}>Boot Linux</button>`)}
-        ${tip(npmTitle || "Install dependencies in Linux (the first time about 1.5 min)",
-          html`<button @click=${() => this.npm("install").catch((e) => this.log(String(e)))} ?disabled=${npmOff}>npm install</button>`)}
-        ${tip(npmTitle || "Run the build script in Linux (vite build)",
-          html`<button @click=${() => this.npm("build").catch((e) => this.log(String(e)))} ?disabled=${npmOff}>npm run build</button>`)}
-        ${tip(!booted ? npmTitle : "Run Vite's dev server in Linux and preview it, with hot reload",
-          html`<button
-            @click=${() => (this.devState === "on" ? this.stopDevServer() : this.startDevServer().catch(() => {}))}
-            ?disabled=${!booted || this.devState === "starting"}
-          >${this.devState === "on" ? "Stop vite dev" : this.devState === "starting" ? "Starting vite…" : "vite dev"}</button>`)}`;
+  /** Single steps for the "More" menu: everything Run does, one at a time. */
+  #moreItems(): MenuItem[] {
+    const booted = this.linuxState === "ready" || this.linuxState === "busy";
+    const busy = this.running || !!this.actionBusy || this.linuxState === "busy";
+    const report = (p: Promise<unknown>) => void p.catch((e) => this.log(String(e)));
+    const items: MenuItem[] = [];
+    if (this.runtime === "node") {
+      items.push(
+        { label: "Bundle (fast, in the page)", shortcut: `${MOD}+S`, action: () => this.bundleFast(), hint: "esbuild in this tab: an instant preview without Linux" },
+        "-",
+        { label: "npm install", action: () => report(this.npm("install")), disabled: busy, hint: "Install dependencies in Linux" },
+        { label: "npm run build", action: () => report(this.npm("build")), disabled: busy || !booted, hint: "vite build into dist/" },
+        { label: this.devState === "on" ? "Stop vite dev" : "Start vite dev", action: () => (this.devState === "on" ? this.stopDevServer() : report(this.startDevServer())), disabled: busy && this.devState !== "on" },
+      );
+    } else {
+      for (const a of this.actions()) items.push({ label: a.label, action: () => report(this.runAction(a.id)), disabled: busy, hint: a.tip });
+      const app = appFor(this.runtime, this.#view());
+      if (app) items.push("-", { label: this.appState === "off" ? `Start ${app.label} only` : `Stop ${app.label}`, action: () => this.#toggleApp(), disabled: busy && this.appState === "off", hint: "Without the install and build steps" });
+    }
+    items.push("-", { label: booted ? "Linux is running" : "Boot Linux", action: () => report(this.bootLinux()), disabled: this.linuxState !== "off" },
+      { label: "Focus the terminal", action: () => this.#term.focus(), hint: "A shell in /work" });
+    return items;
   }
 
-  /** The toolbar's Python/Java buttons: the runtime's actions and its app server. */
-  #renderRuntimeTools(booted: boolean) {
-    const offTitle = !booted ? (this.linuxState === "booting" ? "Linux is starting…" : "Boot Linux first") : "";
-    const busy = !booted || !!this.actionBusy;
+  /** The main controls: ▶ Run (or ■ Stop), Test, More ▾, Run's steps, and the error box. */
+  #renderRunTools() {
+    const serving = this.appState !== "off" || this.devState !== "off";
     const app = appFor(this.runtime, this.#view());
+    const test = this.runtime === "node" ? undefined : this.actions().find((a) => a.id === "test");
+    const runTip = this.runtime === "node"
+      ? "Boot Linux, npm install (when needed) and start vite dev: the preview shows it with hot reload"
+      : `Install ${RUNTIMES[this.runtime].label} and the dependencies, build, then ${app ? `start ${app.label} in the preview` : "run the program (output in the log)"}`;
+    const icon = { todo: "○", run: "◌", ok: "✓", fail: "✗" } as const;
     return html`
-        ${tip(this.linuxState === "off" ? "Start Alpine Linux in this tab, with a shell in the terminal" : "Linux is running",
-          html`<button @click=${() => this.bootLinux().catch(() => {})} ?disabled=${this.linuxState !== "off"}>Boot Linux</button>`)}
-        ${this.actions().map((a) => tip(offTitle || a.tip,
-          html`<button @click=${() => this.runAction(a.id).catch((e) => this.log(String(e)))} ?disabled=${busy}>${this.actionBusy === a.label ? `${a.label}…` : a.label}</button>`))}
-        ${app
-          ? tip(offTitle || `Run ${app.label} in Linux on port ${app.port} and show it in the preview`,
-            html`<button @click=${() => this.#toggleApp()} ?disabled=${!booted}>${this.appState === "on" ? `Stop ${app.label}` : this.appState === "starting" ? `Starting ${app.label}… (stop)` : `Start ${app.label}`}</button>`)
-          : nothing}`;
+      ${this.running || serving
+        ? tip(this.running ? "Stop what Run is doing" : `Stop ${this.runtime === "node" ? "vite dev" : app?.label ?? "the server"}`,
+          html`<button class="danger" @click=${() => this.stopAll()}>■ Stop</button>`)
+        : tip(runTip, html`<button class="primary run-btn" @click=${() => void this.run()}>▶ Run</button>`)}
+      ${this.running && serving ? nothing : serving ? tip("Rebuild and restart", html`<button @click=${() => void this.run()}>↻ Restart</button>`) : nothing}
+      ${test ? tip(test.tip, html`<button @click=${() => this.runAction("test").catch((e) => this.log(String(e)))} ?disabled=${this.running || !!this.actionBusy}>${this.actionBusy === test.label ? "Testing…" : "Test"}</button>`) : nothing}
+      ${tip("Single steps: install, build, the fast in-page bundle, start or stop the server",
+        html`<button @click=${(e: MouseEvent) => { const b = (e.currentTarget as HTMLElement).getBoundingClientRect(); showContextMenu(b.left, b.bottom + 4, this.#moreItems()); }}>More ▾</button>`)}
+      ${this.runSteps.length
+        ? html`<span class="run-steps">${this.runSteps.map((s, i) => html`${i ? html`<span class="dim">›</span>` : nothing}<span class="step ${s.state}" title=${s.hint ?? ""}>${icon[s.state]} ${s.label}${s.ms !== undefined && s.ms >= 1000 ? html` <span class="dim">${fmtMs(s.ms)}</span>` : nothing}</span>`)}</span>`
+        : nothing}
+      ${this.runError
+        ? html`<div class="run-error" role="alert">
+            <div class="row"><strong>✗ ${this.runError.step} failed</strong><span class="spacer"></span><button class="x2" @click=${() => (this.runError = undefined)}>×</button></div>
+            <code>${this.runError.line}</code>
+            <p>${this.runError.hint}</p>
+            <div class="row"><button class="primary" @click=${() => void this.run()}>▶ Run again</button>
+              <button @click=${() => this.querySelector("#log")?.scrollTo({ top: 1e9 })}>Show the log</button></div>
+          </div>`
+        : nothing}`;
   }
 
   render() {
-    const booted = this.linuxState === "ready" || this.linuxState === "busy";
-    const npmOff = !booted || this.linuxState === "busy";
-    const npmTitle = !booted ? (this.linuxState === "booting" ? "Linux is starting…" : "Boot Linux first") : "";
     return html`
       <header>
         <strong>unplayground</strong>
         ${tip("Switch projects, create one, or import from GitHub or a zip", html`<button class="project-name" @click=${() => (this.dialog = true)}>${getProject(this.project.id)?.title ?? this.project.id} ▾</button>`)}
         ${tip("The project's language: the toolbar shows its commands", this.#renderRuntimeToggle(this.runtime, (r) => void this.setRuntime(r), true))}
         <span class="sep"></span>
-        ${this.runtime === "node" ? this.#renderNodeTools(booted, npmOff, npmTitle) : this.#renderRuntimeTools(booted)}
+        ${this.#renderRunTools()}
         <span class="status">${this.statusText}</span>
         <span class="spacer"></span>
         <span class="status">${this.runtime === "node" ? this.diagSummary : ""}</span>

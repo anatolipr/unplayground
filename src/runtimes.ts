@@ -78,8 +78,13 @@ const node: Runtime = {
 
 // --- Python -------------------------------------------------------------------------
 
-/** Runs a command with the project's venv on PATH (made on first use). */
+/**
+ * Runs a command with the project's venv on PATH (made on first use; it
+ * takes about 40 s in the VM). Projects without requirements use the
+ * system python3 and skip it.
+ */
 function inVenv(p: ProjectView, cmd: string): string {
+  if (!pyInstall(p) && !readOverrides(p).actions) return `alias python=python3 pip="python3 -m pip"; ${cmd.replace(/(^|&& |; )python /g, "$1python3 ")}`;
   const v = `${cacheDir(p.id)}/venv`;
   return `[ -x ${v}/bin/python ] || python3 -m venv ${v} || exit 1; export VIRTUAL_ENV=${v} PATH=${v}/bin:$PATH; ${cmd}`;
 }
@@ -145,13 +150,18 @@ export function jdkFor(p: ProjectView): "21" | "25" {
   return m && Number(m[2]) > 21 ? "25" : "21";
 }
 
-/** Every Java command runs with that JDK first on PATH (both may be installed). */
+/** JVM flags that shorten start-up in the emulated guest: C1 only (no C2 compiler threads), serial GC, CDS. */
+const JVM = "-XX:TieredStopAtLevel=1 -XX:+UseSerialGC -Xshare:auto";
+
+/**
+ * Every Java command runs with that JDK first on PATH (both may be
+ * installed), and Maven's own JVM with the same fast-start flags: a short
+ * Maven run otherwise spends much of the emulated CPU on the C2 compiler.
+ */
 const withJdk = (p: ProjectView, cmd: string) => {
   const home = `/usr/lib/jvm/java-${jdkFor(p)}-openjdk`;
-  return `export JAVA_HOME=${home} PATH=${home}/bin:$PATH; ${cmd}`;
+  return `export JAVA_HOME=${home} PATH=${home}/bin:$PATH MAVEN_OPTS="${JVM}"; ${cmd}`;
 };
-/** JVM flags that shorten start-up in the emulated guest. */
-const JVM = "-XX:TieredStopAtLevel=1 -XX:+UseSerialGC -Xshare:auto";
 const JAR = "$(ls target/*.jar | grep -v original | head -1)";
 
 const java: Runtime = {
@@ -191,10 +201,11 @@ function javaApp(p: ProjectView): AppSpec | undefined {
   if (!has(p, "/pom.xml") || !(isSpring(p) || isMicronaut(p))) return undefined;
   // Package again only when a source is newer than the jar: Maven alone takes minutes in the VM.
   const fresh = `[ -n "$(ls target/*.jar 2>/dev/null)" ] && [ -z "$(find src pom.xml -newer ${JAR} -type f 2>/dev/null | head -1)" ]`;
-  const flags = isSpring(p) ? "--server.address=127.0.0.1 --server.port=8080" : "";
+  // Lazy beans: Spring starts noticeably faster on the emulated CPU (beans are made on first use).
+  const flags = isSpring(p) ? "--server.address=127.0.0.1 --server.port=8080 --spring.main.lazy-initialization=true" : "";
   const props = isMicronaut(p) ? "-Dmicronaut.server.host=127.0.0.1 -Dmicronaut.server.port=8080" : "";
   return {
-    cmd: `{ ${fresh} && echo "target/ is up to date: skipping mvn package"; } || mvn -B -q package -DskipTests || exit 1; exec java ${JVM} ${props} -jar ${JAR} ${flags}`,
+    cmd: `{ ${fresh} && echo "target/ is up to date: skipping mvn package"; } || mvn -B package -Dmaven.test.skip=true || exit 1; exec java ${JVM} ${props} -jar ${JAR} ${flags}`,
     port: 8080,
     label: isSpring(p) ? "Spring Boot" : "Micronaut",
   };
@@ -232,4 +243,74 @@ export function appFor(rt: RuntimeId, p: ProjectView): AppSpec | undefined {
   const o = readOverrides(p).app;
   if (o?.cmd && o.port) return { cmd: rt === "python" ? inVenv(p, o.cmd) : o.cmd, port: o.port, label: o.label ?? `app :${o.port}` };
   return RUNTIMES[rt].app(p);
+}
+
+// --- Run: one button, every step in order ---------------------------------------------
+
+/** One step of Run. `cmd` runs in /work; a step without cmd is done by the IDE (Linux, packages, the app server). */
+export type RunStep = { id: string; label: string; cmd?: string; hint?: string };
+
+/**
+ * What Run does for a Python or Java project: its steps (each skips itself
+ * when there is nothing to do), then either an app server for the preview
+ * or a program whose output goes to the log. Node's Run is in ide-app.ts
+ * (npm install when needed, then vite dev).
+ */
+export function runPlan(rt: RuntimeId, p: ProjectView): { steps: RunStep[]; app?: AppSpec; finalCmd?: RunStep } {
+  const app = appFor(rt, p);
+  const acts = actionsFor(rt, p);
+  const act = (id: string) => acts.find((a) => a.id === id);
+  const steps: RunStep[] = [];
+  if (rt === "python") {
+    if (pyInstall(p)) {
+      const v = `${cacheDir(p.id)}/venv`;
+      const stamp = `${v}/.requirements.txt`;
+      const req = has(p, "/requirements.txt") ? "requirements.txt" : "pyproject.toml";
+      steps.push({
+        id: "deps", label: "Dependencies",
+        cmd: inVenv(p, `if cmp -s ${req} ${stamp}; then echo "Dependencies are up to date."; else ${pyInstall(p)} && cp ${req} ${stamp}; fi`),
+        hint: "pip installs the packages in requirements.txt into the project's venv. The first time takes a minute or two.",
+      });
+    }
+    if (app) return { steps, app };
+    const run = act("run");
+    return { steps, finalCmd: run && { id: "run", label: run.label, cmd: run.cmd } };
+  }
+  if (rt === "java") {
+    const build = act("build");
+    if (has(p, "/pom.xml")) {
+      const fresh = `[ -n "$(ls target/*.jar 2>/dev/null)" ] && [ -z "$(find src pom.xml -newer ${JAR} -type f 2>/dev/null | head -1)" ]`;
+      steps.push({
+        id: "build", label: "Build (Maven)",
+        // -Dmaven.test.skip: tests are not even compiled (Test does that); -DskipTests still compiles them.
+        cmd: withJdk(p, `if ${fresh}; then echo "target/ is up to date."; else mvn -B package -Dmaven.test.skip=true; fi`),
+        hint: "Maven compiles and packages the app. The first build downloads dependencies from Maven Central (several minutes); later builds reuse them.",
+      });
+      if (app) return { steps, app };
+      return { steps, finalCmd: { id: "run", label: "Run", cmd: withJdk(p, `java ${JVM} -jar ${JAR}`) } };
+    }
+    if (build) steps.push({ id: "build", label: "Compile (javac)", cmd: build.cmd, hint: "javac compiles every .java file into out/." });
+    const main = mainClass(p);
+    return { steps, finalCmd: main ? { id: "run", label: `Run ${main}`, cmd: withJdk(p, `java ${JVM} -cp out ${main}`) } : undefined };
+  }
+  return { steps, app };
+}
+
+/** The decisive lines of a failed step's output, and what to do about it. */
+export function explainFailure(output: string, exitCode: number): { line: string; hint: string } {
+  const lines = output.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").split("\n").map((l) => l.trimEnd()).filter(Boolean);
+  const find = (re: RegExp) => lines.find((l) => re.test(l));
+  const net = find(/fetch failed|Failed to fetch|Could not transfer artifact|Connection (refused|reset)|Temporary failure in name resolution|ECONNRESET|ETIMEDOUT|NewConnectionError|Read timed out/i);
+  if (net) return { line: net, hint: "A download failed (network). Check your connection and press Run again: finished steps are kept." };
+  const mvn = find(/^\[ERROR\] (?!-|To see|Re-run|For more|$)/);
+  if (mvn) return { line: mvn, hint: "Maven reported an error. The full output is in the build log." };
+  const py = [...lines].reverse().find((l) => /^\w*(Error|Exception)\b.*:/.test(l));
+  if (py) return { line: py, hint: "Python raised an error. The traceback is in the build log." };
+  const pip = find(/^ERROR: /);
+  if (pip) return { line: pip, hint: "pip could not install the requirements. The full output is in the build log." };
+  const javac = find(/\.java:\d+: error:/);
+  if (javac) return { line: javac, hint: "The Java code does not compile. Fix the line above and press Run again." };
+  if (exitCode === 127) return { line: find(/not found/) ?? "command not found", hint: "A command is missing in Linux. Press Run again; if it repeats, open the log." };
+  if (exitCode === 137) return { line: "killed (out of memory or stopped)", hint: "The process was killed. Close other projects or tabs and press Run again." };
+  return { line: lines.at(-1) ?? `exit code ${exitCode}`, hint: "See the build log for the full output." };
 }

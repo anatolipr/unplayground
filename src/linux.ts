@@ -85,7 +85,7 @@ export class Linux {
     this.bootMs = performance.now() - t0;
     await this.vm.exec("sh", ["-c", `${INSTALL_NODE_WRAPPER} && ${USE_HTTP_SOURCES}`], { user: "root", input: NODE_WRAPPER });
     // pip and Maven use plain-HTTP package hosts that the page answers (languageRoutes).
-    await this.vm.exec("sh", ["-c", `${PIP_CONFIG} && ${INSTALL_MAVEN_SETTINGS}`], { user: "root", input: MAVEN_SETTINGS });
+    await this.vm.exec("sh", ["-c", `${PIP_CONFIG} && ${INSTALL_MAVEN_SETTINGS} && mkdir -p /home/user/.cache/pip && chown user:user /home/user/.cache /home/user/.cache/pip`], { user: "root", input: MAVEN_SETTINGS });
     await this.vm.exec("sh", ["-c", `mkdir -p ${nm} && chown -R user:user ${nm.replace(/\/node_modules$/, "")} && mount --bind ${nm} /work/node_modules`], { user: "root" });
 
     this.#unsub.push(this.mem.onChange((c) => this.#fromGuest(c)));
@@ -102,9 +102,13 @@ export class Linux {
   }
 
   /** Run a shell command in /work on pipes, streaming its output. Resolves with the exit code. */
-  async run(cmd: string, onOut: (text: string) => void, opts: { user?: string; timeoutMs?: number } = {}): Promise<number> {
+  async run(cmd: string, onOut: (text: string) => void, opts: { user?: string; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<number> {
     const p = await this.vm.spawn("/bin/sh", ["-lc", cmd], { pty: false, cwd: "/work", user: opts.user });
     void p.stdin.close();
+    // Stop (the IDE's Stop button): kill the command and what it started.
+    const onAbort = () => { onOut("\n[stopped]\n"); p.kill("SIGKILL"); };
+    if (opts.signal?.aborted) onAbort();
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
     const timer = opts.timeoutMs ? setTimeout(() => { onOut(`\n[timed out after ${opts.timeoutMs} ms: SIGKILL]\n`); p.kill("SIGKILL"); }, opts.timeoutMs) : undefined;
     const pump = async (s: ReadableStream<Uint8Array>) => {
       const dec = new TextDecoder();
@@ -114,6 +118,7 @@ export class Linux {
     await Promise.all([pump(p.stdout), pump(p.stderr)]);
     const end = await p.ended;
     clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onAbort);
     this.flush();
     return end.type === "exit" ? end.code : 128 + (end.type === "signal" ? end.signal : 0);
   }
@@ -139,12 +144,12 @@ export class Linux {
    * Install Alpine packages once (Python, Java, Maven…); the VM's disk keeps
    * them. Resolves with apk's exit code (0 when already installed).
    */
-  async ensurePackages(packages: string[], community: boolean, onOut: (text: string) => void): Promise<number> {
+  async ensurePackages(packages: string[], community: boolean, onOut: (text: string) => void, signal?: AbortSignal): Promise<number> {
     if (!packages.length) return 0;
     const check = await this.vm.exec("apk", ["info", "-e", ...packages]);
     if (check.exitCode === 0) return 0;
     onOut(`$ apk add ${packages.join(" ")}\n`);
-    const code = await this.run(`${community ? `${ENABLE_COMMUNITY}; ` : ""}apk add --no-progress ${packages.join(" ")}`, onOut, { user: "root" });
+    const code = await this.run(`${community ? `${ENABLE_COMMUNITY}; ` : ""}apk add --no-progress ${packages.join(" ")}`, onOut, { user: "root", signal });
     await this.sync();
     return code;
   }

@@ -25,6 +25,27 @@ function plain(status: number, text: string): Response {
   return new Response(text, { status, headers: { ...CORS, "Content-Type": "text/plain" } });
 }
 
+/** PyPI's package files (wheels, sdists, .metadata). */
+export const PYPI_FILES_ALLOWED = /^\/packages\/(?!.*\.\.)[\w.+~%/-]+$/;
+
+/**
+ * GET /pypi-files/packages/… from files.pythonhosted.org. It sends CORS
+ * headers, but a cross-origin response hides Content-Encoding from the page
+ * while it shows Content-Length: for gzip-encoded files (.whl.metadata) the
+ * VM got the compressed length with the decompressed body, cut short. A
+ * same-origin response shows every header.
+ */
+export async function proxyPypiFiles(path: string): Promise<Response> {
+  if (!PYPI_FILES_ALLOWED.test(path)) return plain(403, "not a PyPI file path");
+  const up = await fetch("https://files.pythonhosted.org" + path).catch(() => undefined);
+  if (!up) return plain(502, "files.pythonhosted.org did not answer");
+  if (!up.ok) return plain(up.status, `files.pythonhosted.org: ${up.status}`);
+  // No Content-Length: the body here is already decoded.
+  return new Response(up.body, {
+    headers: { ...CORS, "Content-Type": up.headers.get("Content-Type") ?? "application/octet-stream", "Cache-Control": "public, max-age=31536000, immutable" },
+  });
+}
+
 /** PEP 691: the JSON form of the simple index. pip prefers it. */
 const PYPI_JSON = "application/vnd.pypi.simple.v1+json";
 
