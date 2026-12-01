@@ -35,6 +35,7 @@ export function setTheme(c: ThemeChoice) {
 /** Called now and on every change (OS setting or Settings). */
 export function onTheme(fn: (dark: boolean) => void): () => void {
   listeners.add(fn);
+  fn(isDark());
   return () => listeners.delete(fn);
 }
 
