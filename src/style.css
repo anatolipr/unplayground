@@ -43,9 +43,10 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 ide-app {
   display: grid;
   height: 100vh;
-  grid-template-columns: 220px minmax(0, 1fr) minmax(0, 0.8fr);
-  grid-template-rows: auto minmax(0, 1fr) 260px;
-  grid-template-areas: "top top top" "tree editor preview" "bottom bottom bottom";
+  /* The pane sizes are CSS variables, set by the splitters (src/ui/splitter.ts). */
+  grid-template-columns: var(--tree-w, 220px) 5px minmax(0, 1fr) 5px var(--preview-w, 42%);
+  grid-template-rows: auto minmax(0, 1fr) 5px var(--bottom-h, 260px);
+  grid-template-areas: "top top top top top" "tree s-tree editor s-preview preview" "s-bottom s-bottom s-bottom s-bottom s-bottom" "bottom bottom bottom bottom bottom";
 }
 
 header {
@@ -86,7 +87,7 @@ main { grid-area: editor; display: flex; flex-direction: column; min-width: 0; }
 .preview { grid-area: preview; display: flex; flex-direction: column; border-left: 1px solid var(--line); }
 #preview { flex: 1; border: 0; background: white; }
 
-footer { grid-area: bottom; display: grid; grid-template-columns: 1fr 1fr; border-top: 1px solid var(--line); min-height: 0; }
+footer { grid-area: bottom; display: grid; grid-template-columns: minmax(0, var(--term-w, 50%)) 5px minmax(0, 1fr); min-height: 0; }
 #term { padding: 4px; background: var(--term-bg); min-height: 0; overflow: hidden; }
 #log {
   margin: 0; padding: 6px 10px; overflow: auto; white-space: pre-wrap; word-break: break-word;
@@ -205,3 +206,39 @@ table.keys td { padding: 4px 12px 4px 0; }
 .recent-item .x2 { padding: 0 6px; border: 0; background: none; color: var(--dim); }
 button.link { border: 0; background: none; padding: 0; color: var(--accent); font-weight: 600; }
 header .project-name { font-weight: 600; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* --- resizable panes --- */
+.split { background: var(--line); position: relative; z-index: 2; touch-action: none; }
+.split.x { cursor: col-resize; }
+.split.y { cursor: row-resize; }
+.split:hover, .split.dragging { background: color-mix(in srgb, var(--accent) 55%, transparent); }
+/* A wider hit area than the visible 5px. */
+.split::after { content: ""; position: absolute; inset: 0; }
+.split.x::after { left: -3px; right: -3px; }
+.split.y::after { top: -3px; bottom: -3px; }
+.split.s-tree { grid-area: s-tree; }
+.split.s-preview { grid-area: s-preview; }
+.split.s-bottom { grid-area: s-bottom; }
+ide-app.resizing { user-select: none; }
+ide-app.resizing iframe { pointer-events: none; }
+ide-app.resizing-x, ide-app.resizing-x * { cursor: col-resize !important; }
+ide-app.resizing-y, ide-app.resizing-y * { cursor: row-resize !important; }
+aside, .preview { border: 0; }
+#log { border-left: 0; }
+
+/* --- runtime toggle (Node / Python / Java) --- */
+.runtimes { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.runtimes button { border: 0; border-radius: 0; padding: 4px 10px; background: var(--button); }
+.runtimes button + button { border-left: 1px solid var(--line); }
+.runtimes button.on { background: var(--sel); color: #fff; }
+.runtimes button .detected { font-size: 9px; vertical-align: super; margin-left: 2px; opacity: 0.8; }
+header .sep { width: 1px; align-self: stretch; background: var(--line); margin: 2px 2px; }
+
+/* --- Generate (project dialog) --- */
+.gen-tabs { align-self: start; }
+.picked { display: flex; flex-wrap: wrap; gap: 4px; min-height: 24px; align-items: center; }
+.chip { padding: 1px 8px; border-radius: 12px; font-size: 12px; }
+.pick-list { max-height: 220px; overflow: auto; border: 1px solid var(--line); border-radius: 4px; padding: 4px 8px; }
+.pick-group { margin: 8px 0 2px; font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: 0.04em; }
+.pick-list label.check { display: flex; gap: 6px; align-items: flex-start; padding: 2px 0; font-weight: normal; }
+.pick-list label.check .dim { font-size: 12px; }

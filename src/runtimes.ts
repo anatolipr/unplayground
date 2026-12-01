@@ -1,0 +1,235 @@
+// Runtimes: what a project is built and run with in the Linux guest.
+//
+// Node is the original path (esbuild in the page, npm and vite dev in the
+// guest) and keeps its own code in ide-app.ts. Python and Java are described
+// here as data: the Alpine packages they need and the shell commands for
+// each action (install, build, run, test) and for the app server that the
+// preview shows. A project can override the commands in /unplayground.json:
+//
+//   { "runtime": "python",
+//     "actions": { "test": "python -m pytest -q" },
+//     "app": { "cmd": "python app.py", "port": 5000 } }
+
+export type RuntimeId = "node" | "python" | "java";
+
+/** A command the toolbar, the palette and MCP's run_action offer. */
+export type Action = { id: string; label: string; cmd: string; tip: string };
+
+/** A long-running server in the guest that the preview shows. */
+export type AppSpec = { cmd: string; port: number; label: string };
+
+export type ProjectView = {
+  id: string;
+  paths: string[];
+  readText(path: string): string | undefined;
+};
+
+export type Runtime = {
+  id: RuntimeId;
+  label: string;
+  /** Alpine packages (installed once; the VM's disk keeps them). */
+  packages(p: ProjectView): string[];
+  /** The packages are in Alpine's community repository. */
+  community: boolean;
+  /** Does the project look like one of this runtime's? */
+  detect(p: ProjectView): boolean;
+  actions(p: ProjectView): Action[];
+  app(p: ProjectView): AppSpec | undefined;
+};
+
+export type Overrides = {
+  runtime?: RuntimeId;
+  actions?: Record<string, string>;
+  app?: { cmd: string; port: number; label?: string };
+};
+
+export const OVERRIDES_FILE = "/unplayground.json";
+
+export function readOverrides(p: ProjectView): Overrides {
+  try {
+    const o = JSON.parse(p.readText(OVERRIDES_FILE) ?? "{}");
+    return o && typeof o === "object" ? (o as Overrides) : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Per-project caches on the VM's persistent disk (like node_modules). */
+export const cacheDir = (projectId: string) => `/home/user/.cache/unplayground/${projectId.replace(/[^\w.-]/g, "_")}`;
+
+const has = (p: ProjectView, path: string) => p.paths.includes(path);
+const any = (p: ProjectView, re: RegExp) => p.paths.some((x) => re.test(x));
+
+// --- Node (the original path; its actions are ide-app.ts's npm/vite code) ---------------
+
+const node: Runtime = {
+  id: "node",
+  label: "Node",
+  packages: () => ["nodejs", "npm"],
+  community: true,
+  detect: (p) => has(p, "/package.json") || any(p, /\.(ts|tsx|js|jsx|mjs)$/),
+  actions: () => [
+    { id: "bundle", label: "Bundle (fast)", cmd: "", tip: "esbuild in the page" },
+    { id: "install", label: "npm install", cmd: "npm install --no-audit --no-fund", tip: "Install dependencies in Linux" },
+    { id: "build", label: "npm run build", cmd: "npm run build", tip: "Run the build script in Linux" },
+  ],
+  app: () => ({ cmd: "vite dev", port: 5173, label: "vite dev" }),
+};
+
+// --- Python -------------------------------------------------------------------------
+
+/** Runs a command with the project's venv on PATH (made on first use). */
+function inVenv(p: ProjectView, cmd: string): string {
+  const v = `${cacheDir(p.id)}/venv`;
+  return `[ -x ${v}/bin/python ] || python3 -m venv ${v} || exit 1; export VIRTUAL_ENV=${v} PATH=${v}/bin:$PATH; ${cmd}`;
+}
+
+function pyInstall(p: ProjectView): string | undefined {
+  if (has(p, "/requirements.txt")) return "pip install -r requirements.txt";
+  if (has(p, "/pyproject.toml")) return "pip install -e .";
+  return undefined;
+}
+
+const python: Runtime = {
+  id: "python",
+  label: "Python",
+  packages: () => ["python3", "py3-pip"],
+  community: false,
+  detect: (p) => has(p, "/requirements.txt") || has(p, "/pyproject.toml") || has(p, "/manage.py") || any(p, /^\/[^/]+\.py$/),
+  actions(p) {
+    const out: Action[] = [];
+    const install = pyInstall(p);
+    const stamp = has(p, "/requirements.txt") ? ` && cp requirements.txt ${cacheDir(p.id)}/venv/.requirements.txt` : "";
+    if (install) out.push({ id: "install", label: "pip install", cmd: inVenv(p, install + stamp), tip: "Install requirements into the project's venv (kept in this browser)" });
+    const main = ["/main.py", "/app.py"].find((m) => has(p, m));
+    if (main && !has(p, "/manage.py")) out.push({ id: "run", label: `Run ${main.slice(1)}`, cmd: inVenv(p, `python ${main.slice(1)}`), tip: "Run the script; output goes to the build log" });
+    const reqs = p.readText("/requirements.txt") ?? "";
+    const test = has(p, "/manage.py") ? "python manage.py test" : /^pytest\b/m.test(reqs) ? "python -m pytest -q" : "python -m unittest discover -v";
+    out.push({ id: "test", label: "Test", cmd: inVenv(p, test), tip: test });
+    return out;
+  },
+  app(p) {
+    if (!has(p, "/manage.py")) return undefined;
+    // pip install again only when requirements.txt changed (pip's own start-up is slow in the VM).
+    const stamp = `${cacheDir(p.id)}/venv/.requirements.txt`;
+    const install = has(p, "/requirements.txt")
+      ? `{ cmp -s requirements.txt ${stamp} || { pip install -q -r requirements.txt && cp requirements.txt ${stamp}; }; } && `
+      : "";
+    return {
+      cmd: inVenv(p, `${install}exec python manage.py runserver 127.0.0.1:8000`),
+      port: 8000,
+      label: "Django",
+    };
+  },
+};
+
+// --- Java ---------------------------------------------------------------------------
+
+/** The class with a main method: package + file name (plain javac projects). */
+function mainClass(p: ProjectView): string | undefined {
+  const files = p.paths.filter((x) => x.endsWith(".java"));
+  const pick = files.find((f) => f.endsWith("/Main.java")) ?? files.find((f) => /static\s+void\s+main\s*\(/.test(p.readText(f) ?? ""));
+  if (!pick) return undefined;
+  const pkg = /^\s*package\s+([\w.]+)\s*;/m.exec(p.readText(pick) ?? "")?.[1];
+  const cls = pick.split("/").pop()!.replace(/\.java$/, "");
+  return pkg ? `${pkg}.${cls}` : cls;
+}
+
+const isSpring = (p: ProjectView) => /spring-boot/.test(p.readText("/pom.xml") ?? "");
+const isMicronaut = (p: ProjectView) => /io\.micronaut/.test(p.readText("/pom.xml") ?? "");
+
+/** The JDK a project needs: Java 25 (Micronaut 4, new Spring) gets OpenJDK 25, the rest OpenJDK 21. */
+export function jdkFor(p: ProjectView): "21" | "25" {
+  const pom = p.readText("/pom.xml") ?? "";
+  const m = /<(java\.version|jdk\.version|maven\.compiler\.release|release)>\s*(\d+)\s*</.exec(pom);
+  return m && Number(m[2]) > 21 ? "25" : "21";
+}
+
+/** Every Java command runs with that JDK first on PATH (both may be installed). */
+const withJdk = (p: ProjectView, cmd: string) => {
+  const home = `/usr/lib/jvm/java-${jdkFor(p)}-openjdk`;
+  return `export JAVA_HOME=${home} PATH=${home}/bin:$PATH; ${cmd}`;
+};
+/** JVM flags that shorten start-up in the emulated guest. */
+const JVM = "-XX:TieredStopAtLevel=1 -XX:+UseSerialGC -Xshare:auto";
+const JAR = "$(ls target/*.jar | grep -v original | head -1)";
+
+const java: Runtime = {
+  id: "java",
+  label: "Java",
+  packages: (p) => (has(p, "/pom.xml") ? [`openjdk${jdkFor(p)}-jdk`, "maven"] : [`openjdk${jdkFor(p)}-jdk`]),
+  community: true,
+  detect: (p) => has(p, "/pom.xml") || any(p, /\.java$/),
+  actions(p) {
+    return javaActions(p).map((a) => ({ ...a, cmd: withJdk(p, a.cmd) }));
+  },
+  app(p) {
+    const a = javaApp(p);
+    return a && { ...a, cmd: withJdk(p, a.cmd) };
+  },
+};
+
+function javaActions(p: ProjectView): Action[] {
+  if (has(p, "/pom.xml")) {
+    const out: Action[] = [
+      { id: "install", label: "mvn dependencies", cmd: "mvn -B dependency:resolve dependency:resolve-plugins", tip: "Download dependencies from Maven Central (kept in this browser)" },
+      { id: "build", label: "mvn package", cmd: "mvn -B package -DskipTests", tip: "Compile and package into target/" },
+      { id: "test", label: "mvn test", cmd: "mvn -B test", tip: "Run the tests" },
+    ];
+    if (!isSpring(p) && !isMicronaut(p)) out.push({ id: "run", label: "Run jar", cmd: `mvn -B -q package -DskipTests && java ${JVM} -jar ${JAR}`, tip: "Package and run" });
+    return out;
+  }
+  const main = mainClass(p);
+  const compile = "rm -rf out && mkdir -p out && javac -d out $(find . -name '*.java' -not -path './out/*')";
+  return [
+    { id: "build", label: "javac", cmd: compile, tip: "Compile every .java file into out/" },
+    ...(main ? [{ id: "run", label: `Run ${main}`, cmd: `${compile} && java ${JVM} -cp out ${main}`, tip: "Compile and run" }] : []),
+  ];
+}
+
+function javaApp(p: ProjectView): AppSpec | undefined {
+  if (!has(p, "/pom.xml") || !(isSpring(p) || isMicronaut(p))) return undefined;
+  // Package again only when a source is newer than the jar: Maven alone takes minutes in the VM.
+  const fresh = `[ -n "$(ls target/*.jar 2>/dev/null)" ] && [ -z "$(find src pom.xml -newer ${JAR} -type f 2>/dev/null | head -1)" ]`;
+  const flags = isSpring(p) ? "--server.address=127.0.0.1 --server.port=8080" : "";
+  const props = isMicronaut(p) ? "-Dmicronaut.server.host=127.0.0.1 -Dmicronaut.server.port=8080" : "";
+  return {
+    cmd: `{ ${fresh} && echo "target/ is up to date: skipping mvn package"; } || mvn -B -q package -DskipTests || exit 1; exec java ${JVM} ${props} -jar ${JAR} ${flags}`,
+    port: 8080,
+    label: isSpring(p) ? "Spring Boot" : "Micronaut",
+  };
+}
+
+export const RUNTIMES: Record<RuntimeId, Runtime> = { node, python, java };
+export const RUNTIME_IDS: RuntimeId[] = ["node", "python", "java"];
+
+/** The project's runtime: /unplayground.json, else Python or Java files without a package.json, else Node. */
+export function detectRuntime(p: ProjectView): RuntimeId {
+  const o = readOverrides(p).runtime;
+  if (o && o in RUNTIMES) return o;
+  if (has(p, "/package.json")) return "node";
+  if (java.detect(p)) return "java";
+  if (python.detect(p)) return "python";
+  return "node";
+}
+
+/** Actions with /unplayground.json applied (it can change or add commands, not Node's). */
+export function actionsFor(rt: RuntimeId, p: ProjectView): Action[] {
+  const list = RUNTIMES[rt].actions(p);
+  if (rt === "node") return list;
+  const o = readOverrides(p).actions ?? {};
+  for (const [id, cmd] of Object.entries(o)) {
+    const wrapped = rt === "python" ? inVenv(p, cmd) : cmd;
+    const i = list.findIndex((a) => a.id === id);
+    if (i >= 0) list[i] = { ...list[i], cmd: wrapped, tip: cmd };
+    else list.push({ id, label: id, cmd: wrapped, tip: cmd });
+  }
+  return list;
+}
+
+export function appFor(rt: RuntimeId, p: ProjectView): AppSpec | undefined {
+  if (rt === "node") return RUNTIMES.node.app(p);
+  const o = readOverrides(p).app;
+  if (o?.cmd && o.port) return { cmd: rt === "python" ? inVenv(p, o.cmd) : o.cmd, port: o.port, label: o.label ?? `app :${o.port}` };
+  return RUNTIMES[rt].app(p);
+}

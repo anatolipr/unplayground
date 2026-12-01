@@ -7,7 +7,7 @@
 // restarted.
 declare const self: ServiceWorkerGlobalScope;
 
-export type SwRequest = { type: "preview-fetch"; path: string; method: string; headers: [string, string][] };
+export type SwRequest = { type: "preview-fetch"; path: string; method: string; headers: [string, string][]; body?: ArrayBuffer };
 export type SwResponse = { status: number; headers: [string, string][]; body: ArrayBuffer | string | null };
 
 const PREFIX = "/preview/";
@@ -35,7 +35,8 @@ self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
   if (url.origin !== location.origin || !url.pathname.startsWith(PREFIX)) return;
   e.respondWith((async () => {
-    const r = await ask({ type: "preview-fetch", path: url.pathname + url.search, method: e.request.method, headers: [...e.request.headers] });
+    const body = e.request.method === "GET" || e.request.method === "HEAD" ? undefined : await e.request.arrayBuffer();
+    const r = await ask({ type: "preview-fetch", path: url.pathname + url.search, method: e.request.method, headers: [...e.request.headers], body });
     const headers = new Headers(r.headers);
     // The IDE page is cross-origin isolated, so the framed preview must be too.
     headers.set("Cross-Origin-Embedder-Policy", "require-corp");
@@ -43,7 +44,7 @@ self.addEventListener("fetch", (e) => {
     headers.set("Cache-Control", "no-store");
     headers.delete("content-encoding");
     headers.delete("content-length");
-    const nullBody = r.status === 204 || r.status === 304;
+    const nullBody = r.status === 204 || r.status === 304 || (r.status >= 300 && r.status < 400 && headers.has("location"));
     return new Response(nullBody ? null : r.body, { status: r.status, headers });
   })());
 });

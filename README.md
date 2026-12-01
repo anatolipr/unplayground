@@ -48,7 +48,11 @@ The IDE follows the OS light or dark setting (editor: One Dark or the default li
 | **⌕** or Shift Shift | Command palette: every command, and every file to open, with fuzzy search. Recent commands come first. |
 | **?** or F1 | Help, with topics. Small **?** buttons in dialogs open the matching topic, and toolbar buttons have tooltips. |
 | **Project…** | A dialog with three parts. **New project** is a wizard: template, name, strict TS, and an option to make the generated app register its own MCP tools. **Public GitHub repository** takes `owner/repo`, `owner/repo#branch`, or a `github.com/…/tree/REF/sub/dir` URL. **Zip file** imports an uploaded zip; you can also drop one onto the IDE. Each of them replaces the project. |
-| **MCP: off** | Loads js-bridge-mcp's client from `http://localhost:8766` (`?mcp=URL` changes it, and the `?mcp` parameter also connects on load), registers the IDE's tools, and connects as `unkernel-ide`. |
+| **MCP: off** | Loads js-bridge-mcp's client from `http://localhost:8766` (`?mcp=URL` changes it, and the `?mcp` parameter also connects on load), registers the IDE's tools, and connects as `playground`. |
+
+| **Node · Python · Java** | The project's language. The toolbar, the palette and the MCP tools follow it. A Python or Java template sets it; otherwise it follows the files (`package.json`, `requirements.txt`/`manage.py`/`*.py`, `pom.xml`/`*.java`). See "Python and Java" below. |
+
+The panes are resizable: drag the lines between them (double-click a line to reset it). The sizes are kept in this browser.
 
 Both build paths write to the same `dist/`, so the preview shows whichever build ran last. `node_modules/` stays in the guest. It is never copied back into the project.
 
@@ -80,6 +84,35 @@ Both build paths write to the same `dist/`, so the preview shows whichever build
 No Wisp proxy runs in the cloud. npm and Alpine don't need one, and a Worker cannot open TCP connections to hosts behind Cloudflare, such as `registry.npmjs.org`.
 
 Test the production build locally with `npx wrangler pages dev dist --port 8788` (functions included), then `IDE_URL=http://localhost:8788/ node spike/smoke.ts --linux`.
+
+## Python and Java
+
+The same Linux VM runs Python and Java. Node keeps everything above; the other languages add their own toolbar buttons:
+
+| Language | Packages (apk, first use) | Actions | App server in the preview |
+|---|---|---|---|
+| Python | `python3 py3-pip` (a few seconds) | **pip install** (`requirements.txt` or `pyproject.toml`, into a venv per project), **Run** (`main.py`/`app.py`), **Test** (unittest, pytest, or `manage.py test`) | **Start Django** (`manage.py runserver`, port 8000) |
+| Java | `openjdk21-jdk`, plus `maven` with a `pom.xml` (about 2.5 min) | **javac** / **Run** for plain `.java` files; **mvn dependencies**, **mvn package**, **mvn test** with a `pom.xml` | **Start Spring Boot** (`mvn package`, then `java -jar`, port 8080) |
+
+New-project templates: Python script + unittest, Django REST app, Java (javac), Spring Boot REST app (Maven). The REST templates serve a page at `/` that lists and adds items through `api/items`.
+
+- **Packages without a proxy.** pip and Maven reach plain-HTTP hosts that the page answers, like npm: PyPI's files come straight from `files.pythonhosted.org` (it sends CORS headers); PyPI's index and Maven Central go through this site's `/pypi/` and `/maven/` (`src/package-proxy.ts`; the dev server and `functions/` both serve them).
+- **The preview** forwards `/preview/<path>` to the app's `127.0.0.1:PORT/<path>` (`src/app-server.ts`), with request bodies, so the app's links and `fetch()` calls should be relative (`api/items`).
+- **Kept in this browser:** the JDK, Maven's `~/.m2`, and each project's Python venv live on the VM's disk.
+- **Speed:** the guest CPU is emulated. Short scripts and tests feel quick; each JVM start costs 15-20 s, and CPU-heavy code runs about 7x (Java, JIT) to 27x (Python) slower than native.
+- **Other commands or ports:** `/unplayground.json`, for example `{ "actions": { "test": "python -m pytest -q" }, "app": { "cmd": "python app.py", "port": 5000 } }`. `"runtime"` there overrides detection.
+
+### Generators
+
+The project dialog's **Generate** section makes a project with the ecosystems' own scaffolders (`src/generators.ts`):
+
+- **Vite (create-vite)**: every create-vite template (vanilla, lit, react, preact, vue, svelte, solid, qwik; JS and TS), unpacked from its npm tarball in the page. A `base: "./"` is added to the Vite config, so `npm run build` output works in the preview.
+- **Spring Initializr**: Spring Boot version, Java version (17, 21 or 25: the JDKs Alpine has) and dependencies from start.spring.io's metadata; a Maven project. start.spring.io sends no CORS headers, so it goes through this site's `/initializr/`.
+- **Micronaut Launch**: application type, language (Java, Kotlin, Groovy) and features from launch.micronaut.io (it sends CORS headers); a Maven project on OpenJDK 25.
+
+Java projects use the VM's `mvn`, not the Maven wrapper; Gradle builds are not offered (the Gradle wrapper and plugin portal are hosts the VM cannot reach without a proxy). The runtime picks OpenJDK 21 or 25 from the pom's Java version.
+
+MCP tools for any language: `list_actions`, `run_action` (by id), `start_app`, `stop_app`, `set_runtime`, and `generator_options` / `generate_project` for the generators. The Node-specific tools (`bundle`, `diagnostics`, `npm`, `start_dev_server`) are unchanged.
 
 ## The library: unplayground.js for a CDN
 

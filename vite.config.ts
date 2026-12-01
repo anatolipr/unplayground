@@ -1,5 +1,6 @@
 import { defineConfig, type Plugin } from "vite";
 import { MIRROR_ALLOWED } from "./src/guest-scripts";
+import { proxyInitializr, proxyMaven, proxyPypi } from "./src/package-proxy";
 
 /** Dev twin of functions/mirror/[[path]].ts: /mirror/<path> from dl-cdn.alpinelinux.org. */
 const alpineMirror = (): Plugin => ({
@@ -16,6 +17,20 @@ const alpineMirror = (): Plugin => ({
   },
 });
 
+/** Dev twins of functions/pypi and functions/maven: pip's and Maven's packages for the VM. */
+const packageProxies = (): Plugin => ({
+  name: "package-proxies",
+  configureServer(server) {
+    const send = async (res: import("node:http").ServerResponse, r: Response) => {
+      res.writeHead(r.status, Object.fromEntries(r.headers));
+      res.end(Buffer.from(await r.arrayBuffer()));
+    };
+    server.middlewares.use("/pypi", async (req, res) => send(res, await proxyPypi((req.url ?? "/").split("?")[0], req.headers.accept)));
+    server.middlewares.use("/maven", async (req, res) => send(res, await proxyMaven((req.url ?? "/").split("?")[0])));
+    server.middlewares.use("/initializr", async (req, res) => send(res, await proxyInitializr(req.url ?? "/", req.headers.accept)));
+  },
+});
+
 // Cross-origin isolation gives unkernel SharedArrayBuffer (its worker's
 // shared transport). Service-Worker-Allowed lets the preview worker, served
 // from /src/ in dev and /assets/ in a build, control "/".
@@ -26,7 +41,7 @@ const headers = {
 };
 
 export default defineConfig({
-  plugins: [alpineMirror()],
+  plugins: [alpineMirror(), packageProxies()],
   server: { headers },
   preview: { headers },
   // unkernel locates its .wasm files and workers with

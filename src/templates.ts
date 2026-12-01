@@ -1,7 +1,9 @@
 // The new-project wizard's generators. Each returns a flat file map.
 import type { FileData } from "./project-fs";
+import type { RuntimeId } from "./runtimes";
+import { generateMore, type MoreTemplateId } from "./templates-more";
 
-export type TemplateId = "lit-ts" | "vanilla-ts" | "lit-js";
+export type TemplateId = "lit-ts" | "vanilla-ts" | "lit-js" | MoreTemplateId;
 export type WizardOptions = {
   template: TemplateId;
   name: string;
@@ -10,10 +12,14 @@ export type WizardOptions = {
   mcp: boolean;
 };
 
-export const TEMPLATES: { id: TemplateId; label: string }[] = [
-  { id: "lit-ts", label: "Lit + TypeScript" },
-  { id: "vanilla-ts", label: "Vanilla TypeScript" },
-  { id: "lit-js", label: "Lit + JavaScript" },
+export const TEMPLATES: { id: TemplateId; label: string; runtime: RuntimeId }[] = [
+  { id: "lit-ts", label: "Lit + TypeScript", runtime: "node" },
+  { id: "vanilla-ts", label: "Vanilla TypeScript", runtime: "node" },
+  { id: "lit-js", label: "Lit + JavaScript", runtime: "node" },
+  { id: "python-basic", label: "Python script + unittest", runtime: "python" },
+  { id: "python-django", label: "Django REST app", runtime: "python" },
+  { id: "java-basic", label: "Java (javac, no build tool)", runtime: "java" },
+  { id: "java-spring", label: "Spring Boot REST app (Maven)", runtime: "java" },
 ];
 
 const VERSIONS = { lit: "^3.3.3", vite: "^8.4.0", typescript: "~5.9.3" };
@@ -21,6 +27,7 @@ const VERSIONS = { lit: "^3.3.3", vite: "^8.4.0", typescript: "~5.9.3" };
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "app";
 
 export function generate(o: WizardOptions): Record<string, FileData> {
+  if (TEMPLATES.find((t) => t.id === o.template)?.runtime !== "node") return generateMore(o.template as MoreTemplateId, o.name);
   const name = slug(o.name);
   const ts = o.template !== "lit-js";
   const lit = o.template !== "vanilla-ts";

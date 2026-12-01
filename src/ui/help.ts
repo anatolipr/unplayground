@@ -9,7 +9,7 @@ const TOPICS: { id: string; title: string; body: TemplateResult }[] = [
   {
     id: "overview",
     title: "What is this?",
-    body: html`<p>An IDE for Vite projects that runs entirely in this tab. There are two ways to build:</p>
+    body: html`<p>An IDE that runs entirely in this tab: Node (Vite) projects, and also Python and Java (see "Python, Java and Node"). For Node there are two ways to build:</p>
       <ul>
         <li><strong>Bundle (fast)</strong>: esbuild inside the page. It takes well under a second and needs no setup. It cannot run Vite plugins.</li>
         <li><strong>Linux</strong>: a real Alpine Linux, running in WebAssembly (unkernel). It runs the real <code>npm install</code>,
@@ -34,6 +34,29 @@ const TOPICS: { id: string; title: string; body: TemplateResult }[] = [
       <p><strong>Everything is cached in this browser, per project.</strong> Node, npm's cache and each project's
         <code>node_modules</code> live on the VM's disk in IndexedDB, so reopening a project takes about a second instead of a
         minute or more. Only one tab at a time keeps the disk. A second tab runs on a copy in memory.</p>`,
+  },
+  {
+    id: "languages",
+    title: "Python, Java and Node",
+    body: html`<p>The toggle in the toolbar (<strong>Node · Python · Java</strong>) picks the project's language. The toolbar,
+      the palette and the MCP tools show that language's commands. A dot marks a language whose files the project has.
+      A new project from a Python or Java template sets it; otherwise it follows the files.</p>
+      <ul>
+        <li><strong>Node</strong>: the original tools: Bundle (fast), npm install, npm run build, vite dev.</li>
+        <li><strong>Python</strong>: Python 3 from Alpine; <strong>pip install</strong> puts <code>requirements.txt</code> into a venv
+          for the project, kept in this browser. <strong>Run</strong>, <strong>Test</strong> (unittest, pytest or Django's), and
+          <strong>Start Django</strong> for a project with <code>manage.py</code> (port 8000).</li>
+        <li><strong>Java</strong>: OpenJDK 21 from Alpine. Plain <code>.java</code> files build with javac; a <code>pom.xml</code> uses
+          Maven. <strong>Start Spring Boot</strong> packages the app and runs the jar on port 8080. The first time installs the JDK and
+          Maven and downloads from Maven Central (several minutes); later runs reuse them. Each JVM start takes 15–20 s.</li>
+      </ul>
+      <p><strong>The preview shows the app's server</strong> while it runs. The app sees its pages at <code>/</code>, the preview at
+        <code>/preview/</code>, so links and <code>fetch()</code> calls in the app should be relative (<code>api/items</code>).</p>
+      <p>Other commands and ports: add <code>/unplayground.json</code>, for example
+        <code>{ "actions": { "test": "python -m pytest -q" }, "app": { "cmd": "python app.py", "port": 5000 } }</code>.</p>
+      <p><strong>Generate</strong> (in the project dialog) makes a project with create-vite (Lit, TS, React, Vue, Svelte…),
+        Spring Initializr or Micronaut Launch. Java projects build with Maven in the VM.</p>
+      <p><strong>Panes</strong>: drag the lines between them to resize; double-click a line to reset it.</p>`,
   },
   {
     id: "network",

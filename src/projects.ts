@@ -3,8 +3,14 @@
 // (ProjectFs), and the Linux VM keeps its node_modules under that id, so
 // reopening a project restores both. The current project is ?p=<id>.
 
+import type { RuntimeId } from "./runtimes";
+
 export type ProjectSource = "starter" | "new" | "github" | "zip";
-export type ProjectMeta = { id: string; title: string; source: ProjectSource; detail?: string; created: number; opened: number };
+export type ProjectMeta = {
+  id: string; title: string; source: ProjectSource; detail?: string; created: number; opened: number;
+  /** Chosen with the toolbar's runtime toggle; unset means detected from the files. */
+  runtime?: RuntimeId;
+};
 
 const KEY = "unkernel-ide.projects";
 const LAST = "unkernel-ide.last-project";

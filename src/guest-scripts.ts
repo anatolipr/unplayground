@@ -55,3 +55,47 @@ export function packageRoutes(mirror: string): Record<string, string> {
 
 /** The paths the /mirror/ function may fetch from dl-cdn.alpinelinux.org. */
 export const MIRROR_ALLOWED = /^\/alpine\/(v\d+\.\d+|edge)\/(main|community)\/(aarch64|noarch)\/[\w.+~-]+$/;
+
+// --- Python and Java (pip, Maven) -------------------------------------------------
+
+/**
+ * unkernel net routes for pip and Maven, next to packageRoutes(). `origin` is
+ * the site that serves /pypi/ and /maven/ (src/package-proxy.ts). PyPI's
+ * files host sends CORS headers, so the page fetches it directly.
+ */
+export function languageRoutes(origin: string): Record<string, string> {
+  const o = origin.replace(/\/+$/, "");
+  return {
+    "pypi.org": `${o}/pypi`,
+    "files.pythonhosted.org": "https://files.pythonhosted.org",
+    "repo.maven.apache.org": `${o}/maven`,
+    "repo1.maven.org": `${o}/maven`,
+  };
+}
+
+/** pip uses plain-HTTP PyPI (answered by the page; see languageRoutes). Run as root. */
+export const PIP_CONFIG = [
+  "mkdir -p /etc",
+  "printf '[global]\\nindex-url = http://pypi.org/simple/\\ntrusted-host = pypi.org files.pythonhosted.org\\ndisable-pip-version-check = true\\n' > /etc/pip.conf",
+].join(" && ");
+
+/**
+ * Maven uses plain-HTTP Maven Central (answered by the page). The mirror
+ * replaces every repository, and <blocked>false</blocked> keeps Maven's
+ * default HTTP blocker from refusing it. Written for the user "user".
+ */
+export const MAVEN_SETTINGS = `<settings>
+  <mirrors>
+    <mirror>
+      <id>unplayground-central</id>
+      <mirrorOf>*</mirrorOf>
+      <url>http://repo.maven.apache.org/maven2</url>
+      <blocked>false</blocked>
+    </mirror>
+  </mirrors>
+</settings>
+`;
+
+/** Installs MAVEN_SETTINGS (stdin) as /home/user/.m2/settings.xml. Run as root. */
+export const INSTALL_MAVEN_SETTINGS =
+  "mkdir -p /home/user/.m2 && cat > /home/user/.m2/settings.xml && chown -R user:user /home/user/.m2";

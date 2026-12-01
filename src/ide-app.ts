@@ -5,6 +5,7 @@ import { LitElement, html, nothing } from "lit";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import type { Pty } from "unkernel/web";
+import { AppServer } from "./app-server";
 import { DevServer } from "./dev-server";
 import { Editor } from "./editor";
 import { deviceFlowAvailable, getToken, relayUrl, setToken, signInWithDeviceFlow, whoAmI, type DeviceCode } from "./github-auth";
@@ -21,6 +22,9 @@ import { deepText, type PreviewSource } from "./preview";
 import type { FileData, ProjectFs } from "./project-fs";
 import { seed } from "./seed";
 import { generate, TEMPLATES, type TemplateId } from "./templates";
+import { actionsFor, appFor, detectRuntime, RUNTIME_IDS, RUNTIMES, type Action, type ProjectView, type RuntimeId } from "./runtimes";
+import { Splitter } from "./ui/splitter";
+import { generate as runGenerator, generatorOptions, type GenSource, type MicronautOptions, type SpringOptions } from "./generators";
 import { resolveTsconfig } from "./bundler-core";
 import { bundle, diagnose } from "./workers";
 
@@ -52,6 +56,9 @@ const toggleSetting = (name: "autoboot" | "autoinstall") => localStorage.setItem
 
 const termTheme = () => (darkScheme.matches ? TERM_THEMES.dark : TERM_THEMES.light);
 const NOT_SOURCE = /^\/(dist|node_modules)\//;
+/** Java build output stays in the guest (jars are large). */
+const JAVA_OUTPUT = /^\/(target|out)(\/|$)/;
+const secs = (t0: number) => `${((performance.now() - t0) / 1000).toFixed(1)} s`;
 
 // No decorators here: reactive state is declared with `static properties`
 // and `declare`, which works with any class-field semantics.
@@ -78,7 +85,29 @@ export class IdeApp extends LitElement implements IdeApi {
     netState: { state: true },
     netDialog: { state: true },
     netTest: { state: true },
+    runtime: { state: true },
+    appState: { state: true },
+    actionBusy: { state: true },
+    wizardRuntime: { state: true },
+    genSource: { state: true },
+    genOptions: { state: true },
+    genPicked: { state: true },
+    genFilter: { state: true },
+    genStatus: { state: true },
   };
+  /** The project dialog's "Generate" section: source, its options (fetched), picked dependencies/features. */
+  declare private genSource: GenSource;
+  declare private genOptions: Partial<Record<GenSource, unknown>>;
+  declare private genPicked: Set<string>;
+  declare private genFilter: string;
+  declare private genStatus: string;
+  /** The project's runtime (toolbar toggle): Node keeps the original npm/vite path. */
+  declare runtime: RuntimeId;
+  /** The Python/Java app server the preview shows (Node uses devState). */
+  declare private appState: "off" | "starting" | "on";
+  /** The action running in the guest, if any (Python/Java). */
+  declare private actionBusy: string | undefined;
+  declare private wizardRuntime: RuntimeId;
   declare private paths: string[];
   declare private current: string | undefined;
   declare private collapsed: Set<string>;
@@ -117,6 +146,8 @@ export class IdeApp extends LitElement implements IdeApi {
   #linux: Linux | undefined;
   #booting: Promise<void> | undefined;
   #dev: DevServer | undefined;
+  #app: AppServer | undefined;
+  #splits: Record<"tree" | "preview" | "bottom" | "term", Splitter> | undefined;
   #pty: Pty | undefined;
   #diagTimer: ReturnType<typeof setTimeout> | undefined;
   #treeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -138,6 +169,14 @@ export class IdeApp extends LitElement implements IdeApi {
     this.netState = "checking";
     this.netDialog = false;
     this.netTest = "";
+    this.runtime = "node";
+    this.appState = "off";
+    this.wizardRuntime = "node";
+    this.genSource = "vite";
+    this.genOptions = {};
+    this.genPicked = new Set();
+    this.genFilter = "";
+    this.genStatus = "";
   }
 
   protected createRenderRoot() {
@@ -147,9 +186,15 @@ export class IdeApp extends LitElement implements IdeApi {
   connectedCallback() {
     super.connectedCallback();
     this.paths = this.project.paths();
+    this.runtime = getProject(this.project.id)?.runtime ?? detectRuntime(this.#view());
+    this.wizardRuntime = this.runtime;
     this.project.onChange((e) => {
       clearTimeout(this.#treeTimer);
-      this.#treeTimer = setTimeout(() => (this.paths = this.project.paths()), 50);
+      this.#treeTimer = setTimeout(() => {
+        this.paths = this.project.paths();
+        // Without a choice on the toggle, the runtime follows the files (e.g. an agent adds pom.xml).
+        if (!getProject(this.project.id)?.runtime) this.#applyRuntime(detectRuntime(this.#view()));
+      }, 50);
       if (e.origin !== "guest") this.#dev?.changed(e.path, e.type, !e.created);
       if (e.origin === "editor") return;
       if (e.type === "delete") {
@@ -180,8 +225,10 @@ export class IdeApp extends LitElement implements IdeApi {
     }).observe(this.querySelector("#term")!);
     this.#term.writeln("Starting Linux (Alpine on unkernel). The project is at /work…");
     this.#term.onData((d) => void this.#pty?.write(d));
+    this.#initSplitters();
     this.#openDefault();
-    void this.bundleFast().then(() => this.#autoStart());
+    // The fast path is Node's; Python and Java projects go straight to Linux.
+    void (this.runtime === "node" ? this.bundleFast() : Promise.resolve()).then(() => this.#autoStart());
     if (new URLSearchParams(location.search).has("mcp")) void this.toggleMcp();
     void whoAmI().then((u) => (this.ghUser = u?.login), () => setToken(undefined));
     void this.#initNetwork();
@@ -202,6 +249,23 @@ export class IdeApp extends LitElement implements IdeApi {
     });
   }
 
+  /** Draggable dividers between the panes; sizes are kept in localStorage. */
+  #initSplitters() {
+    const tree = new Splitter(this, { name: "tree-w", axis: "x", from: "start", container: () => this, unit: "px", initial: 220, min: 140, max: (w) => Math.max(160, w * 0.4) });
+    this.#splits = {
+      tree,
+      preview: new Splitter(this, { name: "preview-w", axis: "x", from: "end", container: () => this, unit: "px",
+        initial: Math.round(innerWidth * 0.36), min: 220, max: (w) => Math.max(240, w - tree.value - 260) }),
+      bottom: new Splitter(this, { name: "bottom-h", axis: "y", from: "end", container: () => this, unit: "px", initial: 260, min: 60, max: (h) => Math.max(80, h - 160) }),
+      term: new Splitter(this, { name: "term-w", axis: "x", from: "start", container: () => this.querySelector("footer"), unit: "%", initial: 50, min: 10, max: 90 }),
+    };
+  }
+
+  #split(which: "tree" | "preview" | "bottom" | "term", cls: string) {
+    return html`<div class="split ${cls}" data-tip="Drag to resize; double-click to reset"
+      @pointerdown=${(e: PointerEvent) => this.#splits?.[which].start(e)} @dblclick=${() => this.#splits?.[which].reset()}></div>`;
+  }
+
   // --- files -------------------------------------------------------------------
 
   open(path: string | undefined) {
@@ -218,6 +282,13 @@ export class IdeApp extends LitElement implements IdeApi {
   }
 
   #openDefault() {
+    if (this.runtime !== "node") {
+      const prefer = [/^\/main\.py$/, /\/views\.py$/, /\.py$/, /\/Main\.java$/, /Controller\.java$/, /\.java$/];
+      for (const re of prefer) {
+        const hit = this.paths.find((p) => re.test(p));
+        if (hit) return this.open(hit);
+      }
+    }
     const entry = findEntry(this.project);
     const candidates = this.paths.filter((p) => /^\/src\/.*\.(ts|tsx|js|jsx)$/.test(p) && p !== entry);
     this.open(candidates[0] ?? (this.project.read(entry) !== undefined ? entry : this.paths.find((p) => !NOT_SOURCE.test(p))));
@@ -432,11 +503,21 @@ export class IdeApp extends LitElement implements IdeApi {
     const booted = this.linuxState === "ready" || this.linuxState === "busy";
     const cmd = (id: string, label: string, run: () => unknown, detail?: string): PaletteItem => ({ id, label, run, detail, group: "Command" });
     const items: PaletteItem[] = [
-      cmd("bundle", "Bundle (fast)", () => this.bundleFast(), `${MOD}+S`),
+      ...(this.runtime === "node"
+        ? [
+            cmd("bundle", "Bundle (fast)", () => this.bundleFast(), `${MOD}+S`),
+            cmd("npm-install", "npm install", () => this.npm("install").catch((e) => this.log(String(e))), "Linux"),
+            cmd("npm-build", "npm run build", () => this.npm("build").catch((e) => this.log(String(e))), "Linux"),
+            cmd("vite-dev", this.devState === "on" ? "Stop vite dev" : "Start vite dev", () => (this.devState === "on" ? this.stopDevServer() : this.startDevServer().catch(() => {})), "Linux"),
+          ]
+        : [
+            ...this.actions().map((a) => cmd("action:" + a.id, a.label, () => this.runAction(a.id).catch((e) => this.log(String(e))), RUNTIMES[this.runtime].label)),
+            ...(appFor(this.runtime, this.#view())
+              ? [cmd("app", `${this.#appRunning() ? "Stop" : "Start"} ${appFor(this.runtime, this.#view())!.label}`, () => this.#toggleApp(), "preview")]
+              : []),
+          ]),
       cmd("boot", booted ? "Linux is running" : "Boot Linux", () => this.bootLinux().catch(() => {})),
-      cmd("npm-install", "npm install", () => this.npm("install").catch((e) => this.log(String(e))), "Linux"),
-      cmd("npm-build", "npm run build", () => this.npm("build").catch((e) => this.log(String(e))), "Linux"),
-      cmd("vite-dev", this.devState === "on" ? "Stop vite dev" : "Start vite dev", () => (this.devState === "on" ? this.stopDevServer() : this.startDevServer().catch(() => {})), "Linux"),
+      ...RUNTIME_IDS.filter((r) => r !== this.runtime).map((r) => cmd("runtime:" + r, `Switch to ${RUNTIMES[r].label}`, () => this.setRuntime(r), "runtime")),
       cmd("reload", "Reload preview", () => this.reloadPreview()),
       cmd("popout", "Pop out preview (new tab)", () => this.popOutPreview()),
       cmd("new-file", "New file…", () => this.newFile()),
@@ -479,12 +560,12 @@ export class IdeApp extends LitElement implements IdeApi {
    * a project id, then the page switches to it. The same GitHub repo or zip
    * name gets the same id, so its Linux cache (node_modules) is reused.
    */
-  async replaceProject(files: Record<string, FileData>, meta: { source: ProjectSource; detail?: string; title: string }): Promise<number> {
+  async replaceProject(files: Record<string, FileData>, meta: { source: ProjectSource; detail?: string; title: string; runtime?: RuntimeId }): Promise<number> {
     const id = projectIdFor(meta.source, meta.detail ?? meta.title);
     const store = new ProjectStore(id);
     for (const [p, d] of Object.entries(files)) store.files.set(p, d);
     await store.save();
-    saveProjectMeta({ id, title: meta.title, source: meta.source, detail: meta.detail });
+    saveProjectMeta({ id, title: meta.title, source: meta.source, detail: meta.detail, runtime: meta.runtime });
     this.log(`✓ project ${meta.title}: ${Object.keys(files).length} files; opening it…`);
     await this.#linux?.sync();
     // Let an MCP call answer before the page switches.
@@ -513,6 +594,11 @@ export class IdeApp extends LitElement implements IdeApi {
 
   /** Cmd/Ctrl-S: bundle; with the guest's Vite running, push the changes now (HMR runs on its own too). */
   async save() {
+    if (this.runtime !== "node") {
+      // Django reloads itself on file changes; give it a moment, then refresh the preview.
+      if (this.appState === "on") setTimeout(() => void this.reloadPreview(), 1500);
+      return;
+    }
     if (this.devState === "on") await this.#dev?.notify();
     else await this.bundleFast();
   }
@@ -574,6 +660,150 @@ export class IdeApp extends LitElement implements IdeApi {
     this.#diagTimer = setTimeout(() => void this.diagnostics(), delay);
   }
 
+  // --- runtimes (Node / Python / Java) ---------------------------------------------
+
+  #view(): ProjectView {
+    return { id: this.project.id, paths: this.project.paths(), readText: (p) => this.project.readText(p) };
+  }
+
+  /** Switch the runtime in place: the toolbar, the palette and MCP follow it. */
+  #applyRuntime(rt: RuntimeId) {
+    if (rt === this.runtime) return;
+    if (this.appState !== "off") void this.stopApp();
+    this.runtime = rt;
+    if (this.#linux) this.#linux.opts.noSync = rt === "java" ? JAVA_OUTPUT : undefined;
+  }
+
+  /** The toolbar toggle: remember the choice for this project; offer a template when it has no such files. */
+  async setRuntime(rt: RuntimeId, ask = true) {
+    const meta = getProject(this.project.id);
+    saveProjectMeta({ id: this.project.id, title: meta?.title ?? this.project.id, source: meta?.source ?? "starter", detail: meta?.detail, runtime: rt });
+    this.#applyRuntime(rt);
+    const label = RUNTIMES[rt].label;
+    if (ask && !RUNTIMES[rt].detect(this.#view())) {
+      const ok = await confirmDialog({
+        title: `No ${label} files in this project`,
+        message: `Start a new ${label} project from a template? (Cancel keeps this project and shows the ${label} commands.)`,
+        ok: "Choose a template",
+      });
+      if (ok) {
+        this.wizardRuntime = rt;
+        this.dialog = true;
+      }
+    }
+  }
+
+  /** What the current runtime can do: the toolbar's buttons, the palette's commands, MCP's run_action. */
+  actions(): Action[] {
+    return actionsFor(this.runtime, this.#view());
+  }
+
+  listActions() {
+    const app = appFor(this.runtime, this.#view());
+    return {
+      runtime: this.runtime,
+      actions: this.actions().map((a) => ({ id: a.id, label: a.label, command: a.tip })),
+      app: app ? { label: app.label, port: app.port, running: this.#appRunning() } : null,
+    };
+  }
+
+  #appRunning() {
+    return this.runtime === "node" ? this.devState === "on" : this.appState === "on";
+  }
+
+  #ensureRuntime(out: (t: string) => void): Promise<number> {
+    const rt = RUNTIMES[this.runtime];
+    return this.#linux!.ensurePackages(rt.packages(this.#view()), rt.community, out);
+  }
+
+  /** Run one of the runtime's actions (by id) in the guest; resolves with its exit code and output. */
+  async runAction(id: string): Promise<{ exitCode: number; output: string }> {
+    if (this.runtime === "node") {
+      if (id === "bundle") {
+        const r = await this.bundleFast();
+        return { exitCode: r.ok ? 0 : 1, output: r.messages.join("\n") };
+      }
+      if (id === "install" || id === "build") {
+        const before = this.logText().length;
+        const exitCode = await this.npm(id);
+        return { exitCode, output: this.logText().slice(before).slice(-20000) };
+      }
+      throw new Error(`no action "${id}" for Node: bundle, install, build`);
+    }
+    const action = this.actions().find((a) => a.id === id);
+    if (!action) throw new Error(`no action "${id}" for this ${RUNTIMES[this.runtime].label} project: ${this.actions().map((a) => a.id).join(", ")}`);
+    await this.bootLinux();
+    if (this.actionBusy) throw new Error(`"${this.actionBusy}" is still running`);
+    this.actionBusy = action.label;
+    const linux = this.#linux!;
+    let output = "";
+    const out = (t: string) => {
+      output += t;
+      this.log(t, false);
+    };
+    const t0 = performance.now();
+    try {
+      let code = await this.#ensureRuntime(out);
+      if (code === 0) {
+        out(`▶ ${action.label}\n`);
+        code = await linux.run(action.cmd, out);
+      }
+      await linux.sync();
+      this.log(`${code === 0 ? "✓" : "✗"} ${action.label}: exit ${code} in ${secs(t0)}`);
+      return { exitCode: code, output: output.replace(ANSI, "").slice(-20000) };
+    } finally {
+      this.actionBusy = undefined;
+    }
+  }
+
+  /** Start the project's server and show it in the preview (Node: vite dev; Python/Java: the app's server). */
+  async startApp() {
+    if (this.runtime === "node") return this.startDevServer();
+    if (this.appState !== "off") return;
+    const spec = appFor(this.runtime, this.#view());
+    if (!spec) throw new Error(`this ${RUNTIMES[this.runtime].label} project has no server to start (add "app": { "cmd", "port" } to /unplayground.json)`);
+    await this.bootLinux();
+    const linux = this.#linux!;
+    this.appState = "starting";
+    const out = (t: string) => this.log(t, false);
+    const t0 = performance.now();
+    try {
+      if ((await this.#ensureRuntime(out)) !== 0) throw new Error("cannot install the packages (apk)");
+      const app = new AppServer(linux, spec, out);
+      this.#app = app;
+      app.onExit = () => {
+        if (this.#app !== app) return;
+        this.#app = undefined;
+        this.appState = "off";
+      };
+      await app.start();
+      void linux.sync();
+      this.appState = "on";
+      this.log(`✓ ${spec.label} answers on port ${spec.port} after ${secs(t0)}; the preview shows it`);
+      await this.reloadPreview();
+    } catch (e) {
+      this.log(`✗ ${spec.label}: ${(e as Error).message}`);
+      await this.#app?.stop();
+      this.#app = undefined;
+      this.appState = "off";
+      throw e;
+    }
+  }
+
+  async stopApp() {
+    if (this.runtime === "node") return this.stopDevServer();
+    const label = this.#app?.spec.label ?? "app";
+    await this.#app?.stop();
+    this.#app = undefined;
+    this.appState = "off";
+    this.log(`${label} stopped`);
+    await this.reloadPreview();
+  }
+
+  #toggleApp() {
+    return this.#appRunning() || this.appState === "starting" ? this.stopApp() : this.startApp().catch(() => {});
+  }
+
   // --- Linux path ------------------------------------------------------------------
 
   /** Like StackBlitz: Linux boots by itself, and a project with package.json and no cached node_modules gets npm install. */
@@ -581,6 +811,10 @@ export class IdeApp extends LitElement implements IdeApi {
     if (!setting("autoboot")) return this.#term.writeln("Auto-boot is off: click \x1b[1mBoot Linux\x1b[0m (Shift Shift, \"Auto-boot\" turns it on).");
     await this.bootLinux().catch(() => {});
     const linux = this.#linux;
+    if (linux && this.runtime !== "node") {
+      const app = appFor(this.runtime, this.#view());
+      return this.log(`${RUNTIMES[this.runtime].label} project: use the toolbar (${this.actions().map((a) => a.label).join(", ")}${app ? `, Start ${app.label}` : ""}). The first run installs ${RUNTIMES[this.runtime].packages(this.#view()).join(" ")} with apk; this browser keeps it.`);
+    }
     if (!linux || !setting("autoinstall") || this.project.read("/package.json") === undefined) return;
     if (await linux.hasNodeModules()) return this.log("✓ node_modules: cached in this browser for this project");
     this.log("package.json and no node_modules yet: running npm install (once per project; it is kept in this browser)");
@@ -598,7 +832,8 @@ export class IdeApp extends LitElement implements IdeApi {
     this.#term.clear();
     await this.#netReady;
     this.#bootedWisp = this.wisp;
-    const linux = new Linux({ project: this.project, projectId: this.project.id, wisp: this.wisp, log: (m) => this.log(m) });
+    const linux = new Linux({ project: this.project, projectId: this.project.id, wisp: this.wisp, log: (m) => this.log(m),
+      noSync: this.runtime === "java" ? JAVA_OUTPUT : undefined });
     try {
       await linux.boot((stage) => (this.statusText = `booting: ${stage}`));
     } catch (e) {
@@ -703,7 +938,14 @@ export class IdeApp extends LitElement implements IdeApi {
 
   /** Where /preview/* comes from: the guest's Vite while it runs, else dist/ (undefined). */
   previewSource(): PreviewSource {
+    if (this.appState === "on" && this.#app) return { fetch: (p, req) => this.#app!.fetch(p, req) };
     return this.devState === "on" && this.#dev ? { fetch: (p) => this.#dev!.fetch(p) } : undefined;
+  }
+
+  #previewLabel() {
+    if (this.appState === "on" && this.#app) return `${this.#app.spec.label} :${this.#app.spec.port}`;
+    if (this.appState === "starting") return "starting the app…";
+    return this.devState === "on" ? "guest vite dev" : "dist/";
   }
 
   // --- preview, log, status -----------------------------------------------------------
@@ -743,8 +985,11 @@ export class IdeApp extends LitElement implements IdeApi {
       linux: this.linuxState,
       bootMs: this.#linux ? Math.round(this.#linux.bootMs) : undefined,
       network: this.wisp ?? null,
+      runtime: this.runtime,
+      actions: this.actions().map((a) => a.id),
+      app: this.runtime === "node" ? this.devState : this.appState,
       devServer: this.devState,
-      preview: this.devState === "on" ? "guest vite dev" : "dist/",
+      preview: this.#previewLabel(),
       entry: findEntry(this.project),
       currentFile: this.current,
       files: this.project.files.size,
@@ -766,9 +1011,116 @@ export class IdeApp extends LitElement implements IdeApi {
   }
 
   async newProject(o: { template: string; name: string; mcp?: boolean; strict?: boolean }): Promise<number> {
-    if (!TEMPLATES.some((t) => t.id === o.template)) throw new Error(`unknown template: ${o.template}`);
+    const t = TEMPLATES.find((x) => x.id === o.template);
+    if (!t) throw new Error(`unknown template: ${o.template} (${TEMPLATES.map((x) => x.id).join(", ")})`);
     const files = generate({ template: o.template as TemplateId, name: o.name || "my-app", mcp: !!o.mcp, strict: o.strict ?? true });
-    return this.replaceProject(files, { source: "new", detail: o.name || "my-app", title: o.name || "my-app" });
+    return this.replaceProject(files, { source: "new", detail: o.name || "my-app", title: o.name || "my-app", runtime: t.runtime });
+  }
+
+  /** A project from create-vite, Spring Initializr or Micronaut Launch (src/generators.ts). */
+  async generateProject(source: GenSource, options: Record<string, unknown>): Promise<number> {
+    const g = await runGenerator(source, options);
+    return this.replaceProject(g.files, { source: "new", detail: g.detail, title: g.title, runtime: g.runtime });
+  }
+
+  async #loadGenOptions(source: GenSource, force = false) {
+    if (this.genOptions[source] && !force) return;
+    this.genStatus = "Loading options…";
+    try {
+      this.genOptions = { ...this.genOptions, [source]: await generatorOptions(source) };
+      this.genStatus = "";
+    } catch (e) {
+      this.genStatus = `✗ ${(e as Error).message}`;
+    }
+  }
+
+  #pickGenSource(source: GenSource) {
+    this.genSource = source;
+    this.genPicked = new Set(source === "spring" ? ["web"] : []);
+    this.genFilter = "";
+    void this.#loadGenOptions(source);
+  }
+
+  async #onGenerate(e: SubmitEvent) {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(e.target as HTMLFormElement)) as Record<string, string>;
+    const picked = [...this.genPicked];
+    const options: Record<string, unknown> =
+      this.genSource === "vite" ? { template: fd.template, name: fd.name }
+      : this.genSource === "spring" ? { name: fd.name, bootVersion: fd.bootVersion, javaVersion: fd.javaVersion, groupId: fd.groupId, dependencies: picked }
+      : { name: fd.name, type: fd.type, lang: fd.lang, jdk: fd.jdk, basePackage: fd.groupId, features: picked };
+    this.genStatus = "Generating…";
+    try {
+      await this.generateProject(this.genSource, options);
+      this.genStatus = "";
+      this.dialog = false;
+    } catch (err) {
+      this.genStatus = `✗ ${(err as Error).message}`;
+    }
+  }
+
+  /** A filterable checkbox list (Spring dependencies, Micronaut features). */
+  #renderPickList(groups: { group: string; items: { id: string; name: string; description: string }[] }[]) {
+    const f = this.genFilter.toLowerCase();
+    const toggle = (id: string) => {
+      const s = new Set(this.genPicked);
+      s.has(id) ? s.delete(id) : s.add(id);
+      this.genPicked = s;
+    };
+    const shown = groups
+      .map((g) => ({ ...g, items: g.items.filter((i) => !f || `${i.id} ${i.name} ${i.description} ${g.group}`.toLowerCase().includes(f)) }))
+      .filter((g) => g.items.length);
+    return html`
+      <div class="picked">${this.genPicked.size
+        ? [...this.genPicked].map((id) => html`<button type="button" class="chip" @click=${() => toggle(id)} title="Remove">${id} ×</button>`)
+        : html`<span class="dim">None picked</span>`}</div>
+      <input type="search" placeholder="Filter (e.g. web, jpa, security)" .value=${this.genFilter} @input=${(e: Event) => (this.genFilter = (e.target as HTMLInputElement).value)} />
+      <div class="pick-list">${shown.map((g) => html`<div class="pick-group">${g.group}</div>${g.items.map((i) => html`
+        <label class="check" title=${i.description}><input type="checkbox" .checked=${this.genPicked.has(i.id)} @change=${() => toggle(i.id)} />
+          <span><strong>${i.name}</strong> <span class="dim">${i.description}</span></span></label>`)}`)}</div>`;
+  }
+
+  #renderGenerate() {
+    const src = this.genSource;
+    const opts = this.genOptions[src];
+    // First view of a source: fetch its options (once; Retry after an error).
+    if (!opts && !this.genStatus) queueMicrotask(() => void this.#loadGenOptions(src));
+    const tab =(s: GenSource, label: string) => html`<button type="button" class=${s === src ? "on" : ""} @click=${() => this.#pickGenSource(s)}>${label}</button>`;
+    let fields: unknown = html`<p class="dim">Loading…</p>`;
+    if (src === "vite" && opts) {
+      const v = opts as { version: string; templates: string[] };
+      fields = html`<label>Template <select name="template">${v.templates.map((t) => html`<option value=${t} ?selected=${t === "lit-ts"}>${t}</option>`)}</select></label>
+        <p class="dim">From create-vite ${v.version} on npm. Lit, vanilla and the other TS/JS templates build with Bundle (fast); Vue and Svelte need npm install and vite dev.</p>`;
+    } else if (src === "spring" && opts) {
+      const s = opts as SpringOptions;
+      fields = html`<div class="row">
+          <label>Spring Boot <select name="bootVersion">${s.bootVersions.map((v) => html`<option value=${v.id} ?selected=${v.id === s.bootDefault}>${v.name}</option>`)}</select></label>
+          <label>Java <select name="javaVersion">${s.javaVersions.map((v) => html`<option ?selected=${v === s.javaDefault}>${v}</option>`)}</select></label>
+          <label>Group <input name="groupId" value="com.example" /></label>
+        </div>
+        ${this.#renderPickList(s.dependencies)}
+        <p class="dim">Maven project from start.spring.io. The first build downloads its dependencies from Maven Central (minutes; kept in this browser).</p>`;
+    } else if (src === "micronaut" && opts) {
+      const m = opts as MicronautOptions;
+      const cats = [...new Set(m.features.map((x) => x.category))].sort();
+      fields = html`<div class="row">
+          <label>Type <select name="type">${m.types.map((t) => html`<option ?selected=${t === "default"}>${t}</option>`)}</select></label>
+          <label>Language <select name="lang">${m.langs.map((l) => html`<option>${l}</option>`)}</select></label>
+          <label>JDK <select name="jdk">${m.jdks.map((j) => html`<option>${j}</option>`)}</select></label>
+          <label>Package <input name="groupId" value="com.example" /></label>
+        </div>
+        ${this.#renderPickList(cats.map((c) => ({ group: c, items: m.features.filter((x) => x.category === c).map((x) => ({ id: x.name, name: x.title, description: x.description })) })))}
+        <p class="dim">Maven project from launch.micronaut.io (OpenJDK ${m.jdks[0]?.replace("JDK_", "") ?? "25"} in the VM). The feature list is for the "default" type.</p>`;
+    }
+    return html`<form @submit=${(e: SubmitEvent) => this.#onGenerate(e)}>
+      <h3>Generate</h3>
+      <div class="runtimes gen-tabs">${tab("vite", "Vite (create-vite)")}${tab("spring", "Spring Initializr")}${tab("micronaut", "Micronaut Launch")}</div>
+      <label>Name <input name="name" value=${src === "vite" ? "vite-app" : "demo"} required /></label>
+      ${fields}
+      <div class="row"><button type="submit" ?disabled=${!opts || this.genStatus === "Generating…"}>Generate</button>
+        ${this.genStatus ? html`<span class=${this.genStatus.startsWith("✗") ? "hint" : "dim"}>${this.genStatus}</span>` : nothing}
+        ${this.genStatus.startsWith("✗") ? html`<button type="button" @click=${() => this.#loadGenOptions(src, true)}>Retry</button>` : nothing}</div>
+    </form>`;
   }
 
   async #importZipFile(f: File) {
@@ -918,9 +1270,10 @@ export class IdeApp extends LitElement implements IdeApi {
     return html`<div class="backdrop" @click=${(e: Event) => e.target === e.currentTarget && (this.netDialog = false)}>
       <div class="dialog">
         <div class="row"><h2>Network for Linux</h2><span class="spacer"></span>${helpLink("network", "More about the network")}</div>
-        <p><strong>npm and Alpine packages work out of the box.</strong> The page answers the VM's requests to the npm registry
-          itself, and Alpine's packages come through this site's <code>/mirror/</code>. You need nothing else for
-          <strong>npm install</strong>, <strong>npm run build</strong> and <strong>vite dev</strong>.</p>
+        <p><strong>npm, pip, Maven and Alpine packages work out of the box.</strong> The page answers the VM's requests to the npm registry
+          and PyPI's files itself; Alpine's packages, PyPI's index and Maven Central come through this site's <code>/mirror/</code>,
+          <code>/pypi/</code> and <code>/maven/</code>. You need nothing else for <strong>npm install</strong>, <strong>vite dev</strong>,
+          <strong>pip install</strong>, Django, <strong>mvn</strong> and Spring Boot.</p>
         <p>For anything else (git dependencies from GitHub, other registries, <code>curl</code> to any site), the VM's traffic needs a
           relay on your computer: a <em>Wisp proxy</em>. A browser page cannot open raw network connections itself.</p>
         <div>
@@ -951,9 +1304,9 @@ export class IdeApp extends LitElement implements IdeApi {
   #netLabel() {
     switch (this.netState) {
       case "checking": return "Network: …";
-      case "on": return "Network: npm + proxy";
-      case "unreachable": return "Network: npm (proxy down)";
-      default: return "Network: npm";
+      case "on": return "Network: packages + proxy";
+      case "unreachable": return "Network: packages (proxy down)";
+      default: return "Network: packages";
     }
   }
 
@@ -1035,22 +1388,28 @@ export class IdeApp extends LitElement implements IdeApi {
           <h3>Recent</h3>
           <div class="recent">${listProjects().map((p) => html`<div class="recent-item ${p.id === this.project.id ? "on" : ""}">
             <button class="link" @click=${() => this.switchProject(p.id)}>${p.title}</button>
-            <span class="dim">${p.source}${p.id === this.project.id ? " · open" : ""} · ${new Date(p.opened).toLocaleString()}</span>
+            <span class="dim">${p.runtime ? RUNTIMES[p.runtime].label + " · " : ""}${p.source}${p.id === this.project.id ? " · open" : ""} · ${new Date(p.opened).toLocaleString()}</span>
             <span class="spacer"></span>
             ${p.id === this.project.id ? nothing : html`<button class="x2" data-tip="Remove from this browser" @click=${() => this.forgetProjectById(p.id)}>×</button>`}
           </div>`)}</div>
-          <p class="dim">Each project keeps its own files and its own node_modules in this browser, so reopening one skips the slow install.</p>
+          <p class="dim">Each project keeps its own files and its own dependencies (node_modules, the Python venv) in this browser, so reopening one skips the slow install.</p>
         </div>
         <form @submit=${(e: SubmitEvent) => this.#onWizard(e)}>
           <h3>New project</h3>
+          <div class="row">${this.#renderRuntimeToggle(this.wizardRuntime, (r) => (this.wizardRuntime = r))}</div>
           <label>Template
-            <select name="template">${TEMPLATES.map((t) => html`<option value=${t.id}>${t.label}</option>`)}</select>
+            <select name="template">${TEMPLATES.filter((t) => t.runtime === this.wizardRuntime).map((t) => html`<option value=${t.id}>${t.label}</option>`)}</select>
           </label>
           <label>Name <input name="name" value="my-app" required /></label>
-          <label class="check"><input type="checkbox" name="strict" checked /> strict TypeScript</label>
-          <label class="check"><input type="checkbox" name="mcp" /> register MCP tools with js-bridge-mcp</label>
+          ${this.wizardRuntime === "node"
+            ? html`<label class="check"><input type="checkbox" name="strict" checked /> strict TypeScript</label>
+                <label class="check"><input type="checkbox" name="mcp" /> register MCP tools with js-bridge-mcp</label>`
+            : html`<p class="dim">${this.wizardRuntime === "python"
+                ? "Python 3 and pip come from Alpine; packages go into a venv per project, kept in this browser."
+                : "OpenJDK 21 (and Maven for Spring Boot) come from Alpine the first time (a few minutes), then stay in this browser."}</p>`}
           <button type="submit">Create</button>
         </form>
+        ${this.#renderGenerate()}
         <form @submit=${(e: SubmitEvent) => this.#onGitHub(e)}>
           <h3>Public GitHub repository</h3>
           <label>Repository <input name="repo" placeholder="owner/repo, owner/repo#branch, or a github.com/…/tree/… URL" /></label>
@@ -1071,14 +1430,17 @@ export class IdeApp extends LitElement implements IdeApi {
     </div>`;
   }
 
-  render() {
-    const booted = this.linuxState === "ready" || this.linuxState === "busy";
-    const npmOff = !booted || this.linuxState === "busy";
-    const npmTitle = !booted ? (this.linuxState === "booting" ? "Linux is starting…" : "Boot Linux first") : "";
+  /** Node / Python / Java: a segmented toggle (the header's, and the wizard's). */
+  #renderRuntimeToggle(current: RuntimeId, pick: (r: RuntimeId) => void, detect = false) {
+    const view = detect ? this.#view() : undefined;
+    return html`<span class="runtimes" role="radiogroup">${RUNTIME_IDS.map((r) => html`<button type="button" role="radio"
+      aria-checked=${r === current} class=${r === current ? "on" : ""} @click=${() => r !== current && pick(r)}
+      >${RUNTIMES[r].label}${view && r !== current && RUNTIMES[r].detect(view) ? html`<span class="detected" title="This project has ${RUNTIMES[r].label} files">●</span>` : nothing}</button>`)}</span>`;
+  }
+
+  /** The toolbar's Node buttons: the original ones. */
+  #renderNodeTools(booted: boolean, npmOff: boolean, npmTitle: string) {
     return html`
-      <header>
-        <strong>unplayground</strong>
-        ${tip("Switch projects, create one, or import from GitHub or a zip", html`<button class="project-name" @click=${() => (this.dialog = true)}>${getProject(this.project.id)?.title ?? this.project.id} ▾</button>`)}
         ${tip(`Build in the page with esbuild, in well under a second (${MOD}+S)`, html`<button @click=${() => this.bundleFast()} ?disabled=${this.bundling}>Bundle (fast)</button>`)}
         ${tip(this.linuxState === "off" ? "Start Alpine Linux in this tab, with a shell in the terminal" : "Linux is running",
           html`<button @click=${() => this.bootLinux().catch(() => {})} ?disabled=${this.linuxState !== "off"}>Boot Linux</button>`)}
@@ -1090,10 +1452,39 @@ export class IdeApp extends LitElement implements IdeApi {
           html`<button
             @click=${() => (this.devState === "on" ? this.stopDevServer() : this.startDevServer().catch(() => {}))}
             ?disabled=${!booted || this.devState === "starting"}
-          >${this.devState === "on" ? "Stop vite dev" : this.devState === "starting" ? "Starting vite…" : "vite dev"}</button>`)}
+          >${this.devState === "on" ? "Stop vite dev" : this.devState === "starting" ? "Starting vite…" : "vite dev"}</button>`)}`;
+  }
+
+  /** The toolbar's Python/Java buttons: the runtime's actions and its app server. */
+  #renderRuntimeTools(booted: boolean) {
+    const offTitle = !booted ? (this.linuxState === "booting" ? "Linux is starting…" : "Boot Linux first") : "";
+    const busy = !booted || !!this.actionBusy;
+    const app = appFor(this.runtime, this.#view());
+    return html`
+        ${tip(this.linuxState === "off" ? "Start Alpine Linux in this tab, with a shell in the terminal" : "Linux is running",
+          html`<button @click=${() => this.bootLinux().catch(() => {})} ?disabled=${this.linuxState !== "off"}>Boot Linux</button>`)}
+        ${this.actions().map((a) => tip(offTitle || a.tip,
+          html`<button @click=${() => this.runAction(a.id).catch((e) => this.log(String(e)))} ?disabled=${busy}>${this.actionBusy === a.label ? `${a.label}…` : a.label}</button>`))}
+        ${app
+          ? tip(offTitle || `Run ${app.label} in Linux on port ${app.port} and show it in the preview`,
+            html`<button @click=${() => this.#toggleApp()} ?disabled=${!booted}>${this.appState === "on" ? `Stop ${app.label}` : this.appState === "starting" ? `Starting ${app.label}… (stop)` : `Start ${app.label}`}</button>`)
+          : nothing}`;
+  }
+
+  render() {
+    const booted = this.linuxState === "ready" || this.linuxState === "busy";
+    const npmOff = !booted || this.linuxState === "busy";
+    const npmTitle = !booted ? (this.linuxState === "booting" ? "Linux is starting…" : "Boot Linux first") : "";
+    return html`
+      <header>
+        <strong>unplayground</strong>
+        ${tip("Switch projects, create one, or import from GitHub or a zip", html`<button class="project-name" @click=${() => (this.dialog = true)}>${getProject(this.project.id)?.title ?? this.project.id} ▾</button>`)}
+        ${tip("The project's language: the toolbar shows its commands", this.#renderRuntimeToggle(this.runtime, (r) => void this.setRuntime(r), true))}
+        <span class="sep"></span>
+        ${this.runtime === "node" ? this.#renderNodeTools(booted, npmOff, npmTitle) : this.#renderRuntimeTools(booted)}
         <span class="status">${this.statusText}</span>
         <span class="spacer"></span>
-        <span class="status">${this.diagSummary}</span>
+        <span class="status">${this.runtime === "node" ? this.diagSummary : ""}</span>
         ${tip("Let AI agents use this IDE through a local js-bridge-mcp server",
           html`<button @click=${() => this.toggleMcp()}>MCP: ${this.mcpState}</button>`)}
         ${tip("Linux's network: npm and Alpine packages work out of the box; an optional proxy adds the rest",
@@ -1114,20 +1505,24 @@ export class IdeApp extends LitElement implements IdeApi {
         ${this.#tree().children.map((c) => this.#renderNode(c, 0))}
         <div class="tree-hint dim">Right-click for more. Drop files here to add them.</div>
       </aside>
+      ${this.#split("tree", "x s-tree")}
       <main>
         <div class="pane-title">${this.current ?? ""}</div>
         <div id="editor"></div>
       </main>
+      ${this.#split("preview", "x s-preview")}
       <section class="preview">
-        <div class="pane-title">Preview <span class="dim">${this.devState === "on" ? "guest vite dev" : "dist/"}</span>
+        <div class="pane-title">Preview <span class="dim">${this.#previewLabel()}</span>
           <span class="spacer"></span>
           <button data-tip="Reload the preview" @click=${() => this.reloadPreview()}>⟳</button>
           <button data-tip="Pop out: open the preview in a new tab" @click=${() => this.popOutPreview()}>⧉</button>
           ${helpLink("preview", "About the preview")}</div>
         <iframe id="preview"></iframe>
       </section>
+      ${this.#split("bottom", "y s-bottom")}
       <footer>
         <div id="term"></div>
+        ${this.#split("term", "x")}
         <pre id="log"></pre>
       </footer>
       ${this.#renderDialog()}

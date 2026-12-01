@@ -1,12 +1,12 @@
 // The real Linux path: unkernel (Alpine, aarch64 user space) with the
 // project mounted at /work as a MemoryFs, kept in sync with the ProjectFs.
 import { checkSupport, createKernel, MemoryFs, type KernelHandle, type MemoryFsChange, type Pty } from "unkernel/web";
-import { ENABLE_COMMUNITY, INSTALL_NODE_WRAPPER, NODE_WRAPPER, packageRoutes, USE_HTTP_SOURCES } from "./guest-scripts";
+import { ENABLE_COMMUNITY, INSTALL_MAVEN_SETTINGS, INSTALL_NODE_WRAPPER, languageRoutes, MAVEN_SETTINGS, NODE_WRAPPER, packageRoutes, PIP_CONFIG, USE_HTTP_SOURCES } from "./guest-scripts";
 import type { ProjectFs } from "./project-fs";
 
 
 /** Guest paths that never go back into the project (too many files). */
-const NO_SYNC = /^\/(node_modules|\.npm|\.cache)(\/|$)/;
+const NO_SYNC = /^\/(node_modules|\.npm|\.cache|\.venv|\.pytest_cache)(\/|$)|(^|\/)__pycache__(\/|$)|\.pyc$/;
 
 export type LinuxOptions = {
   project: ProjectFs;
@@ -14,6 +14,8 @@ export type LinuxOptions = {
   projectId: string;
   /** An optional Wisp proxy for hosts other than npm and Alpine (GitHub git deps, other registries). */
   wisp?: string;
+  /** More guest paths that stay in the guest (build output such as Java's target/). */
+  noSync?: RegExp;
   log: (line: string) => void;
 };
 
@@ -72,7 +74,7 @@ export class Linux {
       worker,
       distro: new URL("/distros/alpine.erofs", location.href).href,
       // npm (CORS) and Alpine (via /mirror/) are answered by the page itself; a Wisp proxy, if any, carries the rest.
-      net: { kind: "net", backend: { kind: "wisp", servers: wisp ? [wisp] : [], routes: packageRoutes(new URL("/mirror", location.href).href) } },
+      net: { kind: "net", backend: { kind: "wisp", servers: wisp ? [wisp] : [], routes: { ...packageRoutes(new URL("/mirror", location.href).href), ...languageRoutes(location.origin) } } },
       disks: [{ kind: "data", template: "bundled", name: DATA_DISK, size: DATA_DISK_SIZE, mode: this.persistent ? "persistent" : "snapshot" }],
       mounts: { "/work": this.mem },
       onProgress: (p) => onProgress?.(p.stage),
@@ -82,6 +84,8 @@ export class Linux {
     await this.vm.exec("true");
     this.bootMs = performance.now() - t0;
     await this.vm.exec("sh", ["-c", `${INSTALL_NODE_WRAPPER} && ${USE_HTTP_SOURCES}`], { user: "root", input: NODE_WRAPPER });
+    // pip and Maven use plain-HTTP package hosts that the page answers (languageRoutes).
+    await this.vm.exec("sh", ["-c", `${PIP_CONFIG} && ${INSTALL_MAVEN_SETTINGS}`], { user: "root", input: MAVEN_SETTINGS });
     await this.vm.exec("sh", ["-c", `mkdir -p ${nm} && chown -R user:user ${nm.replace(/\/node_modules$/, "")} && mount --bind ${nm} /work/node_modules`], { user: "root" });
 
     this.#unsub.push(this.mem.onChange((c) => this.#fromGuest(c)));
@@ -131,13 +135,31 @@ export class Linux {
     );
   }
 
+  /**
+   * Install Alpine packages once (Python, Java, Maven…); the VM's disk keeps
+   * them. Resolves with apk's exit code (0 when already installed).
+   */
+  async ensurePackages(packages: string[], community: boolean, onOut: (text: string) => void): Promise<number> {
+    if (!packages.length) return 0;
+    const check = await this.vm.exec("apk", ["info", "-e", ...packages]);
+    if (check.exitCode === 0) return 0;
+    onOut(`$ apk add ${packages.join(" ")}\n`);
+    const code = await this.run(`${community ? `${ENABLE_COMMUNITY}; ` : ""}apk add --no-progress ${packages.join(" ")}`, onOut, { user: "root" });
+    await this.sync();
+    return code;
+  }
+
   // --- guest to project sync ---------------------------------------------
 
+  #skip(path: string) {
+    return NO_SYNC.test(path) || !!this.opts.noSync?.test(path);
+  }
+
   #fromGuest(c: MemoryFsChange) {
-    if (NO_SYNC.test(c.path)) return;
+    if (this.#skip(c.path)) return;
     if (c.type === "rename" && c.to) {
       this.#pending.set(c.path, "remove");
-      if (!NO_SYNC.test(c.to)) this.#pending.set(c.to, "write");
+      if (!this.#skip(c.to)) this.#pending.set(c.to, "write");
     } else if (c.type !== "mkdir") {
       this.#pending.set(c.path, c.type);
     }

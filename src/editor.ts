@@ -7,6 +7,10 @@ import { indentWithTab } from "@codemirror/commands";
 import { javascript } from "@codemirror/lang-javascript";
 import { html } from "@codemirror/lang-html";
 import { json } from "@codemirror/lang-json";
+import { python } from "@codemirror/lang-python";
+import { java } from "@codemirror/lang-java";
+import { xml } from "@codemirror/lang-xml";
+import { css } from "@codemirror/lang-css";
 import { lintGutter, setDiagnostics, type Diagnostic } from "@codemirror/lint";
 
 function language(path: string): Extension {
@@ -14,6 +18,10 @@ function language(path: string): Extension {
   if (/\.(js|jsx|mjs)$/.test(path)) return javascript({ jsx: path.endsWith("x") });
   if (path.endsWith(".html")) return html();
   if (path.endsWith(".json")) return json();
+  if (/\.pyi?$/.test(path)) return python();
+  if (/\.(java|kt)$/.test(path)) return java();
+  if (/\.(xml|xsd|svg)$/.test(path)) return xml();
+  if (path.endsWith(".css")) return css();
   return [];
 }
 

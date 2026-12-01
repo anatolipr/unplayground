@@ -41,7 +41,7 @@ export function servePreview(project: ProjectFs, source: () => PreviewSource) {
     if (rel === "" || rel.endsWith("/")) rel += "index.html";
     const data = project.read("/dist/" + rel);
     if (data === undefined) {
-      reply({ status: 404, headers: [["content-type", "text/plain"]], body: `not in dist/: ${rel}\nRun "Bundle (fast)" or "npm run build".` });
+      reply({ status: 404, headers: [["content-type", "text/plain"]], body: `not in dist/: ${rel}\nRun "Bundle (fast)" or "npm run build", or start the app's server (Python, Java).` });
       return;
     }
     const type = TYPES[rel.split(".").pop()?.toLowerCase() ?? ""] ?? "application/octet-stream";

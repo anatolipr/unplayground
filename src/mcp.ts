@@ -7,6 +7,9 @@
 // server sends Access-Control-Allow-Origin: *, which the IDE's COEP
 // (require-corp) needs for a cross-origin module.
 import type { FileData } from "./project-fs";
+import { RUNTIME_IDS, type RuntimeId } from "./runtimes";
+import { TEMPLATES } from "./templates";
+import { generatorOptions, type GenSource } from "./generators";
 
 export const MCP_HOST = new URLSearchParams(location.search).get("mcp")?.replace(/\/+$/, "") || "http://localhost:8766";
 
@@ -34,6 +37,13 @@ export interface IdeApi {
   importProject(source: string): Promise<number>;
   newProject(opts: { template: string; name: string; mcp?: boolean }): Promise<number>;
   status(): Record<string, unknown>;
+  // Generic (any language): the project's actions and its app server.
+  listActions(): { runtime: RuntimeId; actions: { id: string; label: string; command: string }[]; app: { label: string; port: number; running: boolean } | null };
+  runAction(id: string): Promise<{ exitCode: number; output: string }>;
+  startApp(): Promise<void>;
+  stopApp(): Promise<void>;
+  setRuntime(rt: RuntimeId, ask?: boolean): Promise<void>;
+  generateProject(source: GenSource, options: Record<string, unknown>): Promise<number>;
 }
 
 type Bus = {
@@ -54,7 +64,7 @@ const ro = { readOnlyHint: true };
 
 function registerTools(bus: Bus, ide: IdeApi) {
   const t = bus.registerTool.bind(bus);
-  t("status", () => ide.status(), { description: "IDE state: Linux, dev server, network, current file, file count.", annotations: ro });
+  t("status", () => ide.status(), { description: "IDE state: runtime (language), its actions, app server, Linux, network, current file, file count.", annotations: ro });
   // Files. Paths are absolute ("/src/main.ts"); a missing leading "/" is added.
   // node_modules is not part of the project (it lives in the guest).
   const norm = (p: string) => (p.startsWith("/") ? p : "/" + p);
@@ -170,12 +180,33 @@ function registerTools(bus: Bus, ide: IdeApi) {
   });
   t("run", ({ command, root, timeoutSeconds }: { command: string; root?: boolean; timeoutSeconds?: number }) =>
     ide.runInGuest(command, { root, timeoutMs: (timeoutSeconds ?? 600) * 1000 }), {
-    description: "Run a shell command in /work in the Linux guest (boots it if needed). Returns exit code and output (last 20000 chars). The guest CPU is emulated: npm install takes about 80 s, vite build about 12 s.",
+    description: "Run any shell command in /work in the Linux guest (Alpine; boots it if needed). Returns exit code and output (last 20000 chars). Packages: apk add <pkg> with root: true. The guest CPU is emulated: CPU-heavy work is slower than native.",
     params: {
       command: { type: "string", description: "sh -lc command line" },
       root: { type: "boolean", optional: true, description: "Run as root (for apk)" },
       timeoutSeconds: { type: "number", optional: true, description: "Default 600" },
     },
+  });
+  // Generic tools: the same for every language. The runtime decides what an action does.
+  t("list_actions", () => ide.listActions(), {
+    description: "What this project can do: its runtime (node, python, java), its actions (id, label, shell command) and its app server (the preview's). Call before run_action.",
+    annotations: ro,
+  });
+  t("run_action", ({ id }: { id: string }) => ide.runAction(id), {
+    description: "Run one of the project's actions by id (from list_actions: e.g. install, build, run, test). Installs the language's packages in the guest first if needed. Returns exit code and output.",
+    params: { id: { type: "string", description: "An action id from list_actions" } },
+  });
+  t("start_app", async () => (await ide.startApp(), ide.status()), {
+    description: "Start the project's server in the guest and show it in the preview (whatever list_actions reports as app). Waits until it answers HTTP. Then use reload_preview and get_preview_text.",
+  });
+  t("stop_app", async () => (await ide.stopApp(), ide.status()), { description: "Stop the project's server; the preview shows dist/ again." });
+  t("set_runtime", async ({ runtime }: { runtime: RuntimeId }) => {
+    if (!RUNTIME_IDS.includes(runtime)) throw new Error(`runtime is one of ${RUNTIME_IDS.join(", ")}`);
+    await ide.setRuntime(runtime, false);
+    return ide.listActions();
+  }, {
+    description: `Set the project's runtime (${RUNTIME_IDS.join(", ")}) when detection from the files is wrong. Changes the actions and the app server.`,
+    params: { runtime: { type: "string" } },
   });
   t("npm", async ({ script }: { script: "install" | "build" }) => ({ exitCode: await ide.npm(script) }), {
     description: "npm install or npm run build in the guest (installs Node with apk first). Needs the Wisp network. Output goes to the build log (get_log).",
@@ -200,8 +231,26 @@ function registerTools(bus: Bus, ide: IdeApi) {
     params: { source: { type: "string" } },
     annotations: { destructiveHint: true },
   });
+  t("generator_options", ({ source }: { source: GenSource }) => generatorOptions(source), {
+    description: 'Options of a project generator, for generate_project. source: "vite" (create-vite templates), "spring" (Spring Initializr: Boot and Java versions, dependency ids), "micronaut" (Micronaut Launch: types, languages, JDKs, feature names).',
+    params: { source: { type: "string" } },
+    annotations: ro,
+  });
+  t("generate_project", async ({ source, options }: { source: GenSource; options?: Record<string, unknown> }) => ({ files: await ide.generateProject(source, options ?? {}) }), {
+    description: [
+      "Replace the project with one from an ecosystem's generator (the runtime is set from it).",
+      'source "vite": options { template: "lit-ts" | "react-ts" | … (generator_options), name }.',
+      'source "spring": options { name, bootVersion?, javaVersion? ("17" | "21" | "25"), groupId?, dependencies?: ["web", "data-jpa", …] }. Maven.',
+      'source "micronaut": options { name, type? ("default"), lang? ("JAVA" | "KOTLIN" | "GROOVY"), jdk? ("JDK_25"), basePackage?, features?: [names] }. Maven.',
+    ].join(" "),
+    params: {
+      source: { type: "string", description: '"vite", "spring" or "micronaut"' },
+      options: { type: "object", optional: true },
+    },
+    annotations: { destructiveHint: true },
+  });
   t("new_project", async (a: { template: string; name: string; mcp?: boolean }) => ({ files: await ide.newProject(a) }), {
-    description: 'Replace the project with a generated one. template: "lit-ts", "vanilla-ts" or "lit-js".',
+    description: `Replace the project with a generated one. template: ${TEMPLATES.map((x) => `"${x.id}" (${x.label})`).join(", ")}.`,
     params: {
       template: { type: "string" },
       name: { type: "string" },
@@ -224,7 +273,7 @@ export async function connectMcp(ide: IdeApi, onState: (state: string, label: st
   if (!bus) throw new Error(`${MCP_HOST}/tool-bus.js did not install window.__mcpToolBus`);
   registerTools(bus, ide);
   const mod = (await import(/* @vite-ignore */ `${MCP_HOST}/connect.js`)) as { createMcpConnect(o: object): McpConnect };
-  connect = mod.createMcpConnect({ appName: "unkernel-ide", serverUrl: MCP_HOST });
+  connect = mod.createMcpConnect({ appName: "playground", serverUrl: MCP_HOST });
   connect.onConnectionStateChange((s, ch, label) => onState(s, ch === label ? label : `${ch}:${label}`));
   await connect.init();
   return connect;
