@@ -83,12 +83,30 @@ export class ProjectFs extends EventTarget {
   // OPFS can fail where storage is ephemeral (private windows, headless
   // WebKit). IndexedDB still works there, at least for the session.
 
+  /** "saving" while a change waits to be written, then "saved" (the status bar shows it). */
+  saveState: "saved" | "saving" = "saved";
+
+  #setSaveState(s: "saved" | "saving") {
+    if (this.saveState === s) return;
+    this.saveState = s;
+    this.dispatchEvent(new Event("savestate"));
+  }
+
   #scheduleSave() {
     clearTimeout(this.#saveTimer);
+    this.#setSaveState("saving");
     this.#saveTimer = setTimeout(() => void this.save(), 400);
   }
 
   async save() {
+    try {
+      await this.#write();
+    } finally {
+      this.#setSaveState("saved");
+    }
+  }
+
+  async #write() {
     const out: Record<string, { t?: string; b?: string }> = {};
     for (const [p, d] of this.files) out[p] = typeof d === "string" ? { t: d } : { b: toBase64(d) };
     const text = JSON.stringify(out);

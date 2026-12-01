@@ -20,6 +20,8 @@ export type SplitterOptions = {
   min: number;
   /** Max size; for px a function of the container size. */
   max: number | ((containerSize: number) => number);
+  /** Pixels between the container's edge and where the size starts (e.g. the activity bar). */
+  offset?: () => number;
   /** Called after every change (e.g. to refit the terminal). */
   onResize?: () => void;
 };
@@ -61,7 +63,7 @@ export class Splitter {
     const pos = this.o.axis === "x"
       ? (this.o.from === "start" ? e.clientX - box.left : box.right - e.clientX)
       : (this.o.from === "start" ? e.clientY - box.top : box.bottom - e.clientY);
-    const v = this.o.unit === "%" ? (pos / size) * 100 : pos;
+    const v = this.o.unit === "%" ? (pos / size) * 100 : pos - (this.o.offset?.() ?? 0);
     const max = typeof this.o.max === "function" ? this.o.max(size) : this.o.max;
     this.value = Math.round(Math.min(max, Math.max(this.o.min, v)) * 10) / 10;
     this.#apply();

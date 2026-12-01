@@ -48,7 +48,13 @@ The IDE follows the OS light or dark setting (editor: One Dark or the default li
 | **⌕** or Shift Shift | Command palette: every command, and every file to open, with fuzzy search. Recent commands come first. |
 | **?** or F1 | Help, with topics. Small **?** buttons in dialogs open the matching topic, and toolbar buttons have tooltips. |
 | **Project…** | A dialog with three parts. **New project** is a wizard: template, name, strict TS, and an option to make the generated app register its own MCP tools. **Public GitHub repository** takes `owner/repo`, `owner/repo#branch`, or a `github.com/…/tree/REF/sub/dir` URL. **Zip file** imports an uploaded zip; you can also drop one onto the IDE. Each of them replaces the project. |
-| **MCP: off** | Loads js-bridge-mcp's client from `http://localhost:8766` (`?mcp=URL` changes it, and the `?mcp` parameter also connects on load), registers the IDE's tools, and connects as `playground`. |
+| **Activity bar** (left edge) | **Files**, **Search** (Cmd/Ctrl-Shift-F: every text file, with match case, whole word and regex), **Ports in use** (the server the preview shows), **Settings** (theme, format on save, auto-boot, auto npm install, Network, MCP, rename/fork/download), and a light/dark switch. Click the open panel's icon (or Cmd/Ctrl-B) to hide the side bar. |
+| **Editor tabs** | One per open file, kept per project. Middle-click or × closes one; right-click for Close others / to the right / all. **{ }** formats the file with Prettier (Shift-Alt-F; TS, JS, JSON, CSS, HTML, Markdown, YAML; a JSON `.prettierrc` applies). Markdown files have **Preview** (rendered in a sandboxed frame). TypeScript files get completions and hover info from the same LanguageService as the diagnostics. Cmd/Ctrl-P opens a file by name. |
+| **Preview bar** | Back, forward, reload, the address (type a path such as `/api/items` and press Enter) and Open in a new tab. The preview reports its console, uncaught errors and address to the IDE (`PREVIEW_HOOK` in `src/preview.ts`). |
+| **Bottom panel** | Terminal tabs on the left (**+** opens another shell in `/work`); **Build log**, **Console** (the preview's console, repeated lines counted) and **Problems** (TypeScript errors; click one to open the file at that line) on the right. |
+| **Status bar** | Saved / Saving…, the language, Linux's state, the running server's port, TypeScript's error count and the network. |
+| **+ New**, **Fork** | The project dialog's template gallery (Frontend, Python, Java), Generate, Import (GitHub, zip) and Recent. Fork copies the project under a new id. The gallery also opens on a first visit. |
+| **MCP: off** (Settings) | Loads js-bridge-mcp's client from `http://localhost:8766` (`?mcp=URL` changes it, and the `?mcp` parameter also connects on load), registers the IDE's tools, and connects as `playground`. |
 
 | **▶ Run** | Every step in order: boot Linux, install the language and dependencies, build, start the server (preview) or run the program (log). Steps show next to the button; a failure opens a box with the failed step, the decisive error line and a hint. **■ Stop** stops it, **Test** runs the tests, **More ▾** has the single steps (Bundle (fast), npm install, mvn package…). |
 | **Node · Python · Java** | The project's language. The toolbar, the palette and the MCP tools follow it. A Python or Java template sets it; otherwise it follows the files (`package.json`, `requirements.txt`/`manage.py`/`*.py`, `pom.xml`/`*.java`). See "Python and Java" below. |
@@ -56,6 +62,18 @@ The IDE follows the OS light or dark setting (editor: One Dark or the default li
 The panes are resizable: drag the lines between them (double-click a line to reset it). The sizes are kept in this browser.
 
 Both build paths write to the same `dist/`, so the preview shows whichever build ran last. `node_modules/` stays in the guest. It is never copied back into the project.
+
+## Links
+
+Links open a project, like StackBlitz's `/fork/github/…` URLs (`src/links.ts`):
+
+| Link | Opens |
+|---|---|
+| `?template=java-micronaut&name=my-api&file=/README.md` | A new project from a template (a new one per visit). Ids: `lit-ts`, `vanilla-ts`, `lit-js`, `python-basic`, `python-django`, `java-basic`, `java-spring`, `java-micronaut`. |
+| `?github=owner/repo/tree/main/some/dir&file=/README.md&title=Demo` | A GitHub repository or folder (also `owner/repo`, `owner/repo#ref` or a github.com URL). The same repo, ref and folder reuse their project and its cached dependencies. |
+| `?p=<id>&file=/src/app.ts` | A saved project with that file open. |
+
+The first two make the project, then replace the address with `?p=<id>`, so a reload opens it again instead of making another. Sharing a project itself (other than through GitHub) waits for cloud storage.
 
 ## Projects and caching
 

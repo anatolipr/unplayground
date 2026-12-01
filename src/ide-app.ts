@@ -2,12 +2,17 @@
 // plus the project dialog (new / GitHub / zip) and the MCP connection.
 // Light DOM (no shadow root), so CodeMirror and xterm.js use the global CSS.
 import { LitElement, html, nothing } from "lit";
-import { Terminal } from "@xterm/xterm";
-import { FitAddon } from "@xterm/addon-fit";
+import type { Terminal } from "@xterm/xterm";
 import type { Pty } from "unkernel/web";
 import { AppServer } from "./app-server";
 import { DevServer } from "./dev-server";
-import { Editor } from "./editor";
+import { Editor, TS_FILE } from "./editor";
+import { canFormat, formatText } from "./format";
+import { isMarkdown, markdownDoc } from "./markdown";
+import { searchFiles, searchPattern, type SearchHit, type SearchOptions } from "./search";
+import { isDark, onTheme, setTheme, themeChoice, type ThemeChoice } from "./theme";
+import { fileIcon } from "./ui/icons";
+import { Terminals, type TermTab } from "./ui/terminals";
 import { deviceFlowAvailable, getToken, relayUrl, setToken, signInWithDeviceFlow, whoAmI, type DeviceCode } from "./github-auth";
 import { findEntry, importGitHub, importZip } from "./importers";
 import { DEFAULT_WISP, probeWisp, resolveWisp, saveWisp } from "./network";
@@ -21,43 +26,38 @@ import { connectMcp, MCP_HOST, type IdeApi } from "./mcp";
 import { deepText, type PreviewSource } from "./preview";
 import type { FileData, ProjectFs } from "./project-fs";
 import { seed } from "./seed";
-import { generate, TEMPLATES, type TemplateId } from "./templates";
+import { generate, TEMPLATE_GROUPS, TEMPLATES, type TemplateId } from "./templates";
 import { actionsFor, appFor, detectRuntime, explainFailure, runPlan, RUNTIME_IDS, RUNTIMES, type Action, type ProjectView, type RunStep, type RuntimeId } from "./runtimes";
 import { Splitter } from "./ui/splitter";
 import { generate as runGenerator, generatorOptions, type GenSource, type MicronautOptions, type SpringOptions } from "./generators";
 import { resolveTsconfig } from "./bundler-core";
-import { bundle, diagnose } from "./workers";
+import { bundle, diagnose, tsInfo } from "./workers";
 
 type LinuxState = "off" | "booting" | "ready" | "busy";
 type TreeNode = { name: string; path: string; dir: boolean; children: TreeNode[] };
 
 const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 
-// xterm.js colours for the OS light/dark setting (One Dark / One Light).
-const darkScheme = matchMedia("(prefers-color-scheme: dark)");
-const TERM_THEMES = {
-  dark: {
-    background: "#1e2127", foreground: "#dcdfe4", cursor: "#61afef", selectionBackground: "#3e4451",
-    black: "#1e2127", red: "#e06c75", green: "#98c379", yellow: "#e5c07b", blue: "#61afef", magenta: "#c678dd", cyan: "#56b6c2", white: "#dcdfe4",
-    brightBlack: "#5c6370", brightRed: "#e06c75", brightGreen: "#98c379", brightYellow: "#e5c07b", brightBlue: "#61afef", brightMagenta: "#c678dd", brightCyan: "#56b6c2", brightWhite: "#ffffff",
-  },
-  light: {
-    background: "#ffffff", foreground: "#383a42", cursor: "#526fff", selectionBackground: "#d6e2fb",
-    black: "#383a42", red: "#e45649", green: "#50a14f", yellow: "#986801", blue: "#4078f2", magenta: "#a626a4", cyan: "#0184bc", white: "#a0a1a7",
-    brightBlack: "#696c77", brightRed: "#e45649", brightGreen: "#50a14f", brightYellow: "#986801", brightBlue: "#4078f2", brightMagenta: "#a626a4", brightCyan: "#0184bc", brightWhite: "#383a42",
-  },
-};
 /** A hover tooltip that also works on disabled buttons. */
 const tip = (text: string, content: unknown, side: "" | "left" = "") => html`<span class="tip ${side}" data-tip=${text}>${content}</span>`;
 
-/** On/off settings, kept in localStorage; on by default. */
-const setting = (name: "autoboot" | "autoinstall") => localStorage.getItem(`unkernel-ide.${name}`) !== "off";
-const toggleSetting = (name: "autoboot" | "autoinstall") => localStorage.setItem(`unkernel-ide.${name}`, setting(name) ? "off" : "on");
+/** On/off settings, kept in localStorage; on by default except formatOnSave. */
+type SettingName = "autoboot" | "autoinstall" | "formatOnSave";
+const DEFAULT_OFF: SettingName[] = ["formatOnSave"];
+const setting = (name: SettingName) => {
+  const v = localStorage.getItem(`unkernel-ide.${name}`);
+  return v === null ? !DEFAULT_OFF.includes(name) : v !== "off";
+};
+const toggleSetting = (name: SettingName) => localStorage.setItem(`unkernel-ide.${name}`, setting(name) ? "off" : "on");
 
-const termTheme = () => (darkScheme.matches ? TERM_THEMES.dark : TERM_THEMES.light);
 const NOT_SOURCE = /^\/(dist|node_modules)\//;
-/** Java build output stays in the guest (jars are large). */
-const JAVA_OUTPUT = /^\/(target|out)(\/|$)/;
+/** Java build output stays in the guest (jars are large): Maven's target/, javac's out/, Gradle's build/. */
+const JAVA_OUTPUT = /^\/(target|out|build)(\/|$)/;
+/** The side panel the activity bar shows (StackBlitz-style). */
+type SidePanel = "files" | "search" | "ports" | "settings";
+type ConsoleLine = { level: string; text: string; n: number };
+type Problem = { file: string; line: number; col: number; message: string; severity: "error" | "warning" };
+const ACTIVITY_W = 44;
 const secs = (t0: number) => `${((performance.now() - t0) / 1000).toFixed(1)} s`;
 /** "8 s", "2 min 05 s". */
 const fmtMs = (ms: number) => (ms < 60_000 ? `${Math.round(ms / 1000)} s` : `${Math.floor(ms / 60_000)} min ${String(Math.round((ms % 60_000) / 1000)).padStart(2, "0")} s`);
@@ -90,7 +90,6 @@ export class IdeApp extends LitElement implements IdeApi {
     runtime: { state: true },
     appState: { state: true },
     actionBusy: { state: true },
-    wizardRuntime: { state: true },
     genSource: { state: true },
     genOptions: { state: true },
     genPicked: { state: true },
@@ -99,7 +98,43 @@ export class IdeApp extends LitElement implements IdeApi {
     runSteps: { state: true },
     runError: { state: true },
     running: { state: true },
+    tabs: { state: true },
+    side: { state: true },
+    searchQ: { state: true },
+    searchOpts: { state: true },
+    previewAddr: { state: true },
+    consoleLines: { state: true },
+    bottomTab: { state: true },
+    problems: { state: true },
+    mdPreview: { state: true },
+    saveState: { state: true },
+    dialogTab: { state: true },
+    galleryGroup: { state: true },
+    termRev: { state: true },
+    themePick: { state: true },
   };
+  /** Open editor tabs, in order (kept per project in localStorage). */
+  declare private tabs: string[];
+  /** The activity bar's panel, or none (the side bar collapsed). */
+  declare private side: SidePanel | undefined;
+  declare private searchQ: string;
+  declare private searchOpts: SearchOptions;
+  /** The preview's address bar: the path under /preview/ that the frame shows. */
+  declare private previewAddr: string;
+  /** The preview's console (Console tab); repeated lines are counted, not repeated. */
+  declare private consoleLines: ConsoleLine[];
+  declare private bottomTab: "log" | "console" | "problems";
+  /** TypeScript's errors and warnings for the whole project (Problems tab). */
+  declare private problems: Problem[];
+  /** Markdown files: show the rendered page instead of the source. */
+  declare private mdPreview: boolean;
+  declare private saveState: "saved" | "saving";
+  /** The project dialog's section. */
+  declare private dialogTab: "new" | "generate" | "import" | "recent";
+  declare private galleryGroup: (typeof TEMPLATE_GROUPS)[number];
+  /** Bumped when the terminal tabs change (they live outside Lit's state). */
+  declare private termRev: number;
+  declare private themePick: ThemeChoice;
   /** Run (the toolbar's main button): its steps and how far it got; the last failure, explained. */
   declare private runSteps: { id: string; label: string; state: "todo" | "run" | "ok" | "fail"; hint?: string; ms?: number; show?: string }[];
   declare private runError: { step: string; line: string; hint: string } | undefined;
@@ -117,7 +152,6 @@ export class IdeApp extends LitElement implements IdeApi {
   declare private appState: "off" | "starting" | "on";
   /** The action running in the guest, if any (Python/Java). */
   declare private actionBusy: string | undefined;
-  declare private wizardRuntime: RuntimeId;
   declare private paths: string[];
   declare private current: string | undefined;
   declare private collapsed: Set<string>;
@@ -151,14 +185,16 @@ export class IdeApp extends LitElement implements IdeApi {
   #bootedWisp: string | undefined | null = null;
 
   #editor!: Editor;
-  #term!: Terminal;
-  #fit!: FitAddon;
+  #terms!: Terminals;
+  /** The first terminal: Linux's boot messages and the main shell. */
+  get #term(): Terminal {
+    return this.#terms.tabs[0].term;
+  }
   #linux: Linux | undefined;
   #booting: Promise<void> | undefined;
   #dev: DevServer | undefined;
   #app: AppServer | undefined;
   #splits: Record<"tree" | "preview" | "bottom" | "term", Splitter> | undefined;
-  #pty: Pty | undefined;
   #diagTimer: ReturnType<typeof setTimeout> | undefined;
   #treeTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -181,7 +217,6 @@ export class IdeApp extends LitElement implements IdeApi {
     this.netTest = "";
     this.runtime = "node";
     this.appState = "off";
-    this.wizardRuntime = "node";
     this.genSource = "vite";
     this.genOptions = {};
     this.genPicked = new Set();
@@ -189,6 +224,20 @@ export class IdeApp extends LitElement implements IdeApi {
     this.genStatus = "";
     this.runSteps = [];
     this.running = false;
+    this.tabs = [];
+    this.side = "files";
+    this.searchQ = "";
+    this.searchOpts = { regex: false, caseSensitive: false, wholeWord: false };
+    this.previewAddr = "/";
+    this.consoleLines = [];
+    this.bottomTab = "log";
+    this.problems = [];
+    this.mdPreview = false;
+    this.saveState = "saved";
+    this.dialogTab = "new";
+    this.galleryGroup = "Frontend";
+    this.termRev = 0;
+    this.themePick = themeChoice();
   }
 
   protected createRenderRoot() {
@@ -199,7 +248,9 @@ export class IdeApp extends LitElement implements IdeApi {
     super.connectedCallback();
     this.paths = this.project.paths();
     this.runtime = getProject(this.project.id)?.runtime ?? detectRuntime(this.#view());
-    this.wizardRuntime = this.runtime;
+    this.galleryGroup = this.runtime === "python" ? "Python" : this.runtime === "java" ? "Java" : "Frontend";
+    this.tabs = this.#loadTabs();
+    this.project.addEventListener("savestate", () => (this.saveState = this.project.saveState));
     this.project.onChange((e) => {
       clearTimeout(this.#treeTimer);
       this.#treeTimer = setTimeout(() => {
@@ -211,7 +262,8 @@ export class IdeApp extends LitElement implements IdeApi {
       if (e.origin === "editor") return;
       if (e.type === "delete") {
         this.#editor?.close(e.path);
-        if (this.current === e.path) this.current = undefined;
+        if (this.tabs.includes(e.path)) this.closeTab(e.path);
+        else if (this.current === e.path) this.current = undefined;
       }
       else this.#editor?.replace(e.path, this.project.readText(e.path) ?? "");
     });
@@ -224,21 +276,21 @@ export class IdeApp extends LitElement implements IdeApi {
         this.#scheduleDiagnostics();
       },
       onSave: () => void this.save(),
+      onFormat: () => void this.formatDocument(),
+      complete: async (path, text, pos) => (await tsInfo({ kind: "complete", path, text, pos })).completions,
+      hover: async (path, text, pos) => (await tsInfo({ kind: "hover", path, text, pos })).hover,
     });
-    this.#term = new Terminal({ fontSize: 13, fontFamily: "ui-monospace, Menlo, monospace", theme: termTheme() });
-    darkScheme.addEventListener("change", () => (this.#term.options.theme = termTheme()));
-    this.#fit = new FitAddon();
-    this.#term.loadAddon(this.#fit);
-    this.#term.open(this.querySelector<HTMLElement>("#term")!);
-    this.#fit.fit();
-    new ResizeObserver(() => {
-      this.#fit.fit();
-      this.#pty?.resize(this.#term.cols, this.#term.rows);
-    }).observe(this.querySelector("#term")!);
+    this.#terms = new Terminals(this.querySelector<HTMLElement>("#terms")!, () => this.termRev++);
+    this.#terms.add("Terminal");
     this.#term.writeln("Starting Linux (Alpine on unkernel). The project is at /work…");
-    this.#term.onData((d) => void this.#pty?.write(d));
     this.#initSplitters();
-    this.#openDefault();
+    // ?file= (a link) opens that file; else the tabs from last time; else a likely file.
+    const linked = new URLSearchParams(location.search).get("file");
+    if (linked && this.project.readText(linked) !== undefined) {
+      this.#reveal(linked);
+      this.open(linked);
+    } else if (this.tabs.length) this.open(this.tabs.at(-1));
+    else this.#openDefault();
     // The fast path is Node's; Python and Java projects go straight to Linux.
     void (this.runtime === "node" ? this.bundleFast() : Promise.resolve()).then(() => this.#autoStart());
     if (new URLSearchParams(location.search).has("mcp")) void this.toggleMcp();
@@ -253,23 +305,50 @@ export class IdeApp extends LitElement implements IdeApi {
       void this.#importZipFile(f);
     });
     onShiftShift(() => this.palette());
-    addEventListener("keydown", (e: KeyboardEvent) => {
-      if (e.key === "F1") {
-        e.preventDefault();
-        showHelp();
-      }
+    addEventListener("keydown", (e: KeyboardEvent) => this.#globalKey(e));
+    // The preview's console and address (PREVIEW_HOOK in preview.ts).
+    addEventListener("message", (e: MessageEvent) => {
+      if (e.origin !== location.origin || !e.data?.__preview) return;
+      if (e.data.__preview === "nav") this.#onPreviewNav(String(e.data.text).replace(/^\/preview/, "").replace(/[?&]t=\d+$/, "") || "/");
+      else this.#consoleAdd(String(e.data.level), String(e.data.text));
     });
+    onTheme(() => this.requestUpdate());
+    // First visit: the template gallery, like a "New project" screen.
+    if (!localStorage.getItem("unkernel-ide.welcomed") && this.project.id === "starter" && !new URLSearchParams(location.search).has("p")) {
+      localStorage.setItem("unkernel-ide.welcomed", "1");
+      this.dialogTab = "new";
+      this.dialog = true;
+    }
+  }
+
+  /** Shortcuts that work anywhere in the IDE. */
+  #globalKey(e: KeyboardEvent) {
+    const mod = e.metaKey || e.ctrlKey;
+    // e.code: Alt changes e.key on macOS (Alt-Shift-W is "„").
+    const k = e.code.startsWith("Key") ? e.code.slice(3).toLowerCase() : e.key.toLowerCase();
+    if (e.key === "F1") showHelp();
+    else if (mod && e.shiftKey && k === "f") this.showSide("search");
+    else if (mod && e.shiftKey && k === "e") this.showSide("files");
+    else if (mod && !e.shiftKey && k === "p") this.quickOpen();
+    else if (mod && !e.shiftKey && k === "b") this.side = this.side ? undefined : "files";
+    else if (mod && e.shiftKey && k === "p") this.palette();
+    else if (e.altKey && e.shiftKey && k === "w" && this.current) this.closeTab(this.current);
+    else return;
+    e.preventDefault();
   }
 
   /** Draggable dividers between the panes; sizes are kept in localStorage. */
   #initSplitters() {
-    const tree = new Splitter(this, { name: "tree-w", axis: "x", from: "start", container: () => this, unit: "px", initial: 220, min: 140, max: (w) => Math.max(160, w * 0.4) });
+    const tree = new Splitter(this, { name: "tree-w", axis: "x", from: "start", container: () => this, unit: "px", initial: 240, min: 160, max: (w) => Math.max(180, w * 0.4),
+      offset: () => ACTIVITY_W });
     this.#splits = {
       tree,
       preview: new Splitter(this, { name: "preview-w", axis: "x", from: "end", container: () => this, unit: "px",
         initial: Math.round(innerWidth * 0.36), min: 220, max: (w) => Math.max(240, w - tree.value - 260) }),
-      bottom: new Splitter(this, { name: "bottom-h", axis: "y", from: "end", container: () => this, unit: "px", initial: 260, min: 60, max: (h) => Math.max(80, h - 160) }),
-      term: new Splitter(this, { name: "term-w", axis: "x", from: "start", container: () => this.querySelector("footer"), unit: "%", initial: 50, min: 10, max: 90 }),
+      bottom: new Splitter(this, { name: "bottom-h", axis: "y", from: "end", container: () => this, unit: "px", initial: 260, min: 60, max: (h) => Math.max(80, h - 160),
+        offset: () => this.querySelector<HTMLElement>(".statusbar")?.offsetHeight ?? 0 }),
+      term: new Splitter(this, { name: "term-w", axis: "x", from: "start", container: () => this.querySelector("footer"), unit: "%", initial: 50, min: 10, max: 90,
+        onResize: () => this.#terms?.fit() }),
     };
   }
 
@@ -285,12 +364,123 @@ export class IdeApp extends LitElement implements IdeApi {
     const text = this.project.readText(path);
     if (text === undefined) return;
     this.current = path;
+    this.selected = path;
+    if (!this.tabs.includes(path)) this.#setTabs([...this.tabs, path]);
     this.#editor.open(path, text);
     this.#scheduleDiagnostics(0);
   }
 
   openFile(path: string) {
     this.open(path);
+  }
+
+  /** Open a file at a 1-based line (search results, problems, console). */
+  openAt(path: string, line: number, col = 0) {
+    this.#reveal(path);
+    this.mdPreview = false;
+    this.open(path);
+    if (this.current === path) queueMicrotask(() => this.#editor.goTo(line, col));
+  }
+
+  // --- editor tabs --------------------------------------------------------------
+
+  #tabsKey() {
+    return `unkernel-ide.tabs.${this.project.id}`;
+  }
+
+  #loadTabs(): string[] {
+    try {
+      const t = JSON.parse(localStorage.getItem(this.#tabsKey()) ?? "[]") as string[];
+      return t.filter((p) => typeof this.project.read(p) === "string");
+    } catch {
+      return [];
+    }
+  }
+
+  #setTabs(tabs: string[]) {
+    this.tabs = tabs;
+    localStorage.setItem(this.#tabsKey(), JSON.stringify(tabs));
+  }
+
+  /** Close a tab; the one next to it becomes current. */
+  closeTab(path: string) {
+    const i = this.tabs.indexOf(path);
+    const rest = this.tabs.filter((p) => p !== path);
+    this.#setTabs(rest);
+    if (this.current !== path) return;
+    const next = rest[Math.min(i, rest.length - 1)];
+    if (next) this.open(next);
+    else {
+      this.#editor.close(path);
+      this.current = undefined;
+    }
+  }
+
+  closeTabs(which: "others" | "all" | "right", path = this.current) {
+    const i = path ? this.tabs.indexOf(path) : -1;
+    const keep = which === "all" ? [] : which === "others" ? this.tabs.filter((p) => p === path) : this.tabs.slice(0, i + 1);
+    for (const p of this.tabs) if (!keep.includes(p)) this.#editor.close(p);
+    this.#setTabs(keep);
+    if (this.current && !keep.includes(this.current)) {
+      this.current = undefined;
+      if (keep.length) this.open(keep.at(-1));
+    }
+  }
+
+  #tabMenu(path: string, e: MouseEvent) {
+    e.preventDefault();
+    showContextMenu(e.clientX, e.clientY, [
+      { label: "Close", shortcut: "Alt+Shift+W", action: () => this.closeTab(path) },
+      { label: "Close others", action: () => this.closeTabs("others", path), disabled: this.tabs.length < 2 },
+      { label: "Close to the right", action: () => this.closeTabs("right", path), disabled: this.tabs.at(-1) === path },
+      { label: "Close all", action: () => this.closeTabs("all") },
+      "-",
+      { label: "Reveal in files", action: () => (this.#reveal(path), (this.selected = path), this.showSide("files")) },
+      { label: "Copy path", action: () => void navigator.clipboard.writeText(path) },
+    ]);
+  }
+
+  // --- side panels: files, search, ports, settings ----------------------------------------
+
+  showSide(panel: SidePanel) {
+    this.side = panel;
+    if (panel === "search") queueMicrotask(() => this.querySelector<HTMLInputElement>(".search-box input")?.select());
+  }
+
+  #toggleSide(panel: SidePanel) {
+    this.side = this.side === panel ? undefined : panel;
+    if (this.side === "search") this.showSide("search");
+  }
+
+  /** Cmd/Ctrl-P: the palette with files only. */
+  quickOpen() {
+    showPalette(this.#fileItems());
+  }
+
+  #fileItems(): PaletteItem[] {
+    return this.paths
+      .filter((p) => !p.startsWith("/dist/") && typeof this.project.read(p) === "string")
+      .map((p): PaletteItem => ({ id: "file:" + p, label: baseName(p), detail: dirName(p) || "/", group: "File", run: () => (this.#reveal(p), this.open(p)) }));
+  }
+
+  // --- format, markdown --------------------------------------------------------------
+
+  /** Shift-Alt-F, the editor's Format button, and format on save: Prettier for TS/JS/JSON/CSS/HTML/Markdown/YAML. */
+  async formatDocument(path = this.current): Promise<boolean> {
+    if (!path || !canFormat(path)) return false;
+    const text = this.project.readText(path);
+    if (text === undefined) return false;
+    try {
+      const rc = this.project.readText("/.prettierrc") ?? this.project.readText("/.prettierrc.json");
+      const out = await formatText(path, text, rc);
+      if (out !== text && this.project.readText(path) === text) {
+        this.project.write(path, out, "formatter");
+      }
+      return true;
+    } catch (e) {
+      this.log(`✗ format ${path}: ${(e as Error).message.split("\n")[0]}`);
+      return false;
+    }
   }
 
   #openDefault() {
@@ -363,6 +553,9 @@ export class IdeApp extends LitElement implements IdeApi {
   }
 
   #afterMove(from: string, to: string) {
+    const moved = (p: string) => (p === from || p.startsWith(from + "/") ? to + p.slice(from.length) : p);
+    for (const p of this.tabs) if (moved(p) !== p) this.#editor.rename(p, moved(p));
+    this.#setTabs(this.tabs.map(moved));
     if (this.current === from || this.current?.startsWith(from + "/")) this.open(to + this.current.slice(from.length));
     this.selected = to;
     this.#reveal(to);
@@ -538,21 +731,30 @@ export class IdeApp extends LitElement implements IdeApi {
       cmd("new-folder", "New folder…", () => this.newFolder()),
       cmd("upload", "Upload files…", () => this.uploadInto(this.#targetDir())),
       cmd("download", "Download project (.zip)", () => downloadZip(this.project, "", "project")),
-      cmd("project", "New project / import (GitHub, zip)…", () => (this.dialog = true)),
+      cmd("project", "New project from a template…", () => ((this.dialogTab = "new"), (this.dialog = true))),
+      cmd("import", "Import from GitHub or a zip…", () => ((this.dialogTab = "import"), (this.dialog = true))),
       cmd("network", "Network settings…", () => ((this.netTest = ""), (this.netDialog = true))),
       cmd("mcp", "Connect MCP (js-bridge-mcp)", () => this.toggleMcp()),
-      cmd("terminal", "Focus terminal", () => this.#term.focus()),
+      cmd("terminal", "Focus terminal", () => this.#terms.current?.term.focus()),
+      cmd("new-terminal", "New terminal", () => void this.newTerminal(), "Linux"),
+      cmd("format", "Format document", () => void this.formatDocument(), "Shift+Alt+F"),
+      cmd("format-on-save", `Format on save: ${setting("formatOnSave") ? "on" : "off"}`, () => toggleSetting("formatOnSave"), "toggle"),
+      cmd("search", "Search in files", () => this.showSide("search"), `${MOD}+Shift+F`),
+      cmd("quick-open", "Go to file…", () => this.quickOpen(), `${MOD}+P`),
+      cmd("settings", "Settings", () => this.showSide("settings")),
+      cmd("fork", "Fork this project (a copy to change freely)", () => void this.forkProject()),
+      cmd("rename-project", "Rename project…", () => void this.renameProject()),
+      cmd("close-tabs", "Close all editor tabs", () => this.closeTabs("all")),
+      ...(["system", "light", "dark"] as ThemeChoice[]).filter((t) => t !== this.themePick).map((t) => cmd("theme:" + t, `Theme: ${t === "system" ? "follow the system" : t}`, () => this.#setTheme(t), "theme")),
       cmd("clear-log", "Clear build log", () => (this.querySelector("#log")!.textContent = "")),
       cmd("collapse", "Collapse all folders", () => this.#setCollapsed(true)),
       cmd("autoboot", `Auto-boot Linux on page load: ${setting("autoboot") ? "on" : "off"}`, () => toggleSetting("autoboot"), "toggle"),
       cmd("autoinstall", `Auto npm install for new projects: ${setting("autoinstall") ? "on" : "off"}`, () => toggleSetting("autoinstall"), "toggle"),
-      cmd("projects", "Switch project…", () => (this.dialog = true)),
+      cmd("projects", "Switch project…", () => ((this.dialogTab = "recent"), (this.dialog = true))),
       ...listProjects().filter((p) => p.id !== this.project.id).map((p) => cmd("open:" + p.id, `Open project: ${p.title}`, () => this.switchProject(p.id), p.source)),
       cmd("help", "Help", () => showHelp(), "F1"),
       cmd("keys", "Keyboard shortcuts", () => showHelp("keys")),
-      ...this.paths
-        .filter((p) => !p.startsWith("/dist/") && typeof this.project.read(p) === "string")
-        .map((p): PaletteItem => ({ id: "file:" + p, label: baseName(p), detail: dirName(p) || "/", group: "File", run: () => (this.#reveal(p), (this.selected = p), this.open(p)) })),
+      ...this.#fileItems(),
     ];
     showPalette(items);
   }
@@ -560,8 +762,84 @@ export class IdeApp extends LitElement implements IdeApi {
   #channel = new BroadcastChannel("unkernel-ide-preview");
 
   /** The preview in its own tab. It gets files (and HMR) through this tab. */
-  popOutPreview(path = "/preview/") {
+  popOutPreview(path = "/preview" + this.previewAddr) {
     window.open(path, "unkernel-ide-preview");
+  }
+
+  // The address bar's own history: the frame navigates with location.replace(),
+  // so back and forward never touch the IDE's history (the frame and the page
+  // share one session history).
+  #nav: string[] = [];
+  #navAt = -1;
+
+  /** The frame is at `addr` (its hook says so, or the address bar sent it there). Back/forward set #navAt first, so they add nothing. */
+  #onPreviewNav(addr: string) {
+    this.previewAddr = addr;
+    if (this.#nav[this.#navAt] === addr) return;
+    this.#nav = [...this.#nav.slice(0, this.#navAt + 1), addr];
+    this.#navAt = this.#nav.length - 1;
+    this.requestUpdate();
+  }
+
+  /** Show a path of the app in the preview ("/api/items"). */
+  previewGo(addr: string, fromHistory = false) {
+    const a = "/" + addr.trim().replace(/^\/*(preview\/?)?/, "");
+    // Pages without the hook (a 404, JSON from an API) still get an entry.
+    if (fromHistory) this.previewAddr = a;
+    else this.#onPreviewNav(a);
+    const f = this.querySelector<HTMLIFrameElement>("#preview")!;
+    try {
+      f.contentWindow!.location.replace("/preview" + a);
+    } catch {
+      f.src = "/preview" + a;
+    }
+  }
+
+  #previewBack(step: -1 | 1) {
+    const at = this.#navAt + step;
+    if (at < 0 || at >= this.#nav.length) return;
+    this.#navAt = at;
+    this.previewGo(this.#nav[at], true);
+    this.requestUpdate();
+  }
+
+  #consoleAdd(level: string, text: string) {
+    const last = this.consoleLines.at(-1);
+    if (last && last.level === level && last.text === text) {
+      this.consoleLines = [...this.consoleLines.slice(0, -1), { ...last, n: last.n + 1 }];
+      return;
+    }
+    this.consoleLines = [...this.consoleLines.slice(-499), { level, text, n: 1 }];
+    // An error in the app: show the Console tab once, unless the log is busy with Run.
+    if (level === "error" && this.bottomTab !== "console" && !this.running && !this.#consoleNoticed) {
+      this.#consoleNoticed = true;
+      this.bottomTab = "console";
+    }
+  }
+
+  #consoleNoticed = false;
+
+  /** Copy this project under a new id (a fork) and open the copy. */
+  async forkProject() {
+    const meta = getProject(this.project.id);
+    const title = `${meta?.title ?? this.project.id} (fork)`;
+    const files: Record<string, FileData> = {};
+    for (const [p, d] of this.project.files) if (!NOT_SOURCE.test(p)) files[p] = d;
+    await this.replaceProject(files, { source: "new", detail: title, title, runtime: meta?.runtime });
+  }
+
+  async renameProject() {
+    const meta = getProject(this.project.id);
+    const title = await askText({ title: "Rename project", value: meta?.title ?? this.project.id, ok: "Rename", validate: (v) => (v.trim() ? undefined : "A name, please") });
+    if (!title?.trim()) return;
+    saveProjectMeta({ id: this.project.id, title: title.trim(), source: meta?.source ?? "new", detail: meta?.detail, runtime: meta?.runtime });
+    document.title = `${title.trim()} · unplayground`;
+    this.requestUpdate();
+  }
+
+  #setTheme(t: ThemeChoice) {
+    setTheme(t);
+    this.themePick = t;
   }
 
   showInPreview(distPath: string) {
@@ -608,6 +886,7 @@ export class IdeApp extends LitElement implements IdeApi {
 
   /** Cmd/Ctrl-S: bundle; with the guest's Vite running, push the changes now (HMR runs on its own too). */
   async save() {
+    if (setting("formatOnSave") && this.current && canFormat(this.current)) await this.formatDocument();
     if (this.runtime !== "node") {
       // Django reloads itself on file changes; give it a moment, then refresh the preview.
       if (this.appState === "on") setTimeout(() => void this.reloadPreview(), 1500);
@@ -660,6 +939,10 @@ export class IdeApp extends LitElement implements IdeApi {
     const r = await diagnose({ files, tsconfig: tsconfig ? JSON.stringify(tsconfig) : undefined });
     const errors = r.diags.filter((d) => d.severity === "error").length;
     this.diagSummary = `TS: ${errors} error${errors === 1 ? "" : "s"} (${r.ms.toFixed(0)} ms)`;
+    this.problems = r.diags.map((d) => {
+      const before = (files[d.file] ?? "").slice(0, d.from).split("\n");
+      return { file: d.file, line: before.length, col: before.at(-1)!.length, message: d.message, severity: d.severity };
+    });
     if (this.#editor.path) this.#editor.setDiagnostics(r.diags.filter((d) => d.file === this.#editor.path));
     return r.diags.map((d) => ({
       file: d.file,
@@ -701,7 +984,8 @@ export class IdeApp extends LitElement implements IdeApi {
         ok: "Choose a template",
       });
       if (ok) {
-        this.wizardRuntime = rt;
+        this.galleryGroup = rt === "python" ? "Python" : rt === "java" ? "Java" : "Frontend";
+        this.dialogTab = "new";
         this.dialog = true;
       }
     }
@@ -1026,17 +1310,31 @@ export class IdeApp extends LitElement implements IdeApi {
     await this.#startShell();
   }
 
-  async #startShell() {
-    const pty = await this.#linux!.shell(this.#term.cols, this.#term.rows);
-    this.#pty = pty;
-    void pty.output.pipeTo(new WritableStream({ write: (b) => this.#term.write(b) }));
+  /** A shell in /work for a terminal tab (the first one by default); a new one starts when it ends. */
+  async #startShell(tab: TermTab = this.#terms.tabs[0]) {
+    const pty = await this.#linux!.shell(tab.term.cols, tab.term.rows);
+    if (!this.#terms.tabs.includes(tab)) return void pty.close();
+    tab.write = (d) => void pty.write(d);
+    tab.resize = (c, r) => void pty.resize(c, r);
+    tab.dispose = () => void pty.close();
+    void pty.output.pipeTo(new WritableStream({ write: (b) => tab.term.write(b) }));
     void pty.ended.then(() => {
-      if (this.#pty !== pty) return;
-      this.#pty = undefined;
-      this.#term.writeln("\r\n[shell ended: starting a new one]");
-      void this.#startShell();
+      if (!this.#terms.tabs.includes(tab)) return;
+      tab.write = undefined;
+      tab.term.writeln("\r\n[shell ended: starting a new one]");
+      void this.#startShell(tab);
     });
-    this.#term.focus();
+    if (tab === this.#terms.current) tab.term.focus();
+  }
+
+  /** Another terminal tab with its own shell (boots Linux if needed). */
+  async newTerminal() {
+    const tab = this.#terms.add();
+    if (this.linuxState === "off" || this.linuxState === "booting") {
+      tab.term.writeln("Starting Linux…");
+      await this.bootLinux();
+    }
+    await this.#startShell(tab);
   }
 
   /** Run a command in /work (for MCP). Output also goes to the build log. */
@@ -1144,10 +1442,14 @@ export class IdeApp extends LitElement implements IdeApi {
       if (n) this.log(`vite: invalidated ${n} module${n === 1 ? "" : "s"}`);
     }
     this.#channel.postMessage("reload");
+    this.consoleLines = [];
+    this.#consoleNoticed = false;
     const f = this.querySelector<HTMLIFrameElement>("#preview")!;
     await new Promise<void>((resolve) => {
       f.addEventListener("load", () => resolve(), { once: true });
-      f.src = `/preview/?t=${Date.now()}`;
+      // The same page again (the address bar's), or the app's start page.
+      if (this.previewAddr !== "/" && f.contentWindow?.location.pathname.startsWith("/preview/")) f.contentWindow.location.reload();
+      else f.src = `/preview/?t=${Date.now()}`;
       setTimeout(resolve, 15_000);
     });
   }
@@ -1347,18 +1649,6 @@ export class IdeApp extends LitElement implements IdeApi {
     } finally {
       this.busyMsg = "";
     }
-  }
-
-  async #onWizard(e: SubmitEvent) {
-    e.preventDefault();
-    const fd = new FormData(e.target as HTMLFormElement);
-    await this.newProject({
-      template: String(fd.get("template")),
-      name: String(fd.get("name")),
-      strict: fd.get("strict") === "on",
-      mcp: fd.get("mcp") === "on",
-    });
-    this.dialog = false;
   }
 
   async #onGitHub(e: SubmitEvent) {
@@ -1577,69 +1867,313 @@ export class IdeApp extends LitElement implements IdeApi {
       e.dataTransfer!.effectAllowed = "move";
     };
     const sel = n.path === this.selected;
+    const act = (label: string, icon: string, fn: () => unknown) =>
+      html`<button class="row-act" title=${label} aria-label=${label} @click=${(e: Event) => (e.stopPropagation(), void fn())}>${icon}</button>`;
     if (n.dir) {
       const open = !this.collapsed.has(n.path);
       return html`<div data-path=${n.path} class="node dir ${sel ? "selected" : ""} ${this.dropTarget === n.path ? "drop" : ""}" style=${pad} draggable="true"
           @dragstart=${drag} @dragover=${(e: DragEvent) => this.#dragOver(n.path, e)} @dragleave=${() => (this.dropTarget = undefined)}
           @drop=${(e: DragEvent) => this.#drop(n.path, e)}
           @click=${() => ((this.selected = n.path), this.#toggleDir(n.path))} @contextmenu=${(e: MouseEvent) => this.#menuFor(n.path, e)}>
-          <span class="twisty">${open ? "▾" : "▸"}</span><span>${n.name}</span></div>
+          <span class="twisty">${open ? "▾" : "▸"}</span><span class="name">${n.name}</span>
+          <span class="row-acts">${act("New file", "+", () => this.newFile(n.path))}${act("New folder", "⊞", () => this.newFolder(n.path))}${act("Rename", "✎", () => this.renamePath(n.path))}${act("Delete", "🗑", () => this.deleteFile(n.path))}</span></div>
         ${open ? n.children.map((c) => this.#renderNode(c, depth + 1)) : nothing}`;
     }
     return html`<div data-path=${n.path} class="node file ${n.path === this.current ? "active" : ""} ${sel ? "selected" : ""}" style=${pad} draggable="true"
       @dragstart=${drag} @dragover=${(e: DragEvent) => this.#dragOver(dirName(n.path), e)} @drop=${(e: DragEvent) => this.#drop(dirName(n.path), e)}
       @click=${() => ((this.selected = n.path), this.open(n.path))} @contextmenu=${(e: MouseEvent) => this.#menuFor(n.path, e)} title=${n.path}>
-      <span>${n.name}</span><button class="x" data-tip="Delete" @click=${(e: Event) => (e.stopPropagation(), this.deleteFile(n.path))}>×</button>
+      <span class="twisty"></span>${fileIcon(n.path)}<span class="name">${n.name}</span>
+      <span class="row-acts">${act("Rename", "✎", () => this.renamePath(n.path))}${act("Delete", "🗑", () => this.deleteFile(n.path))}</span>
     </div>`;
+  }
+
+  // --- side panels ---------------------------------------------------------------------
+
+  #renderFiles() {
+    return html`<div class="side-head"><span>Files</span>
+        <button class="icon" data-tip="New file" @click=${() => this.newFile()}>+</button>
+        <button class="icon" data-tip="New folder" @click=${() => this.newFolder()}>⊞</button>
+        <button class="icon" data-tip="Upload files" @click=${() => this.uploadInto(this.#targetDir())}>⇪</button>
+        <button class="icon" data-tip="Download project (.zip)" @click=${() => downloadZip(this.project, "", "project")}>⇩</button>
+        <button class="icon" data-tip="Collapse all" @click=${() => this.#setCollapsed(true)}>⊟</button></div>
+      <div class="tree ${this.dropTarget === "" ? "drop" : ""}" tabindex="0" @keydown=${(e: KeyboardEvent) => this.#treeKey(e)}
+        @contextmenu=${(e: MouseEvent) => this.#menuFor(undefined, e)}
+        @dragover=${(e: DragEvent) => this.#dragOver("", e)} @dragleave=${(e: DragEvent) => e.target === e.currentTarget && (this.dropTarget = undefined)}
+        @drop=${(e: DragEvent) => this.#drop("", e)}>
+        ${this.#tree().children.map((c) => this.#renderNode(c, 0))}
+        <div class="tree-hint dim">Right-click for more. Drop files here to add them.</div>
+      </div>`;
+  }
+
+  #searchMemo: { key: string; result: ReturnType<typeof searchFiles> | string } | undefined;
+
+  #search(): ReturnType<typeof searchFiles> | string {
+    const key = JSON.stringify([this.searchQ, this.searchOpts, this.paths.length, this.project.files.size, this.saveState]);
+    if (this.#searchMemo?.key === key) return this.#searchMemo.result;
+    const re = searchPattern(this.searchQ, this.searchOpts);
+    const result = typeof re === "string" ? re : searchFiles(this.project.files, re);
+    this.#searchMemo = { key, result };
+    return result;
+  }
+
+  #renderSearch() {
+    const r = this.searchQ ? this.#search() : "";
+    const opt = (k: keyof SearchOptions, label: string, title: string) => html`<button class="opt ${this.searchOpts[k] ? "on" : ""}" title=${title}
+      aria-pressed=${this.searchOpts[k]} @click=${() => (this.searchOpts = { ...this.searchOpts, [k]: !this.searchOpts[k] })}>${label}</button>`;
+    const byFile = new Map<string, SearchHit[]>();
+    if (typeof r !== "string") for (const h of r.hits) byFile.set(h.path, [...(byFile.get(h.path) ?? []), h]);
+    const snippet = (h: SearchHit) => {
+      const start = Math.max(0, h.col - 30);
+      return html`${start ? "…" : ""}${h.text.slice(start, h.col)}<mark>${h.text.slice(h.col, h.col + h.len)}</mark>${h.text.slice(h.col + h.len, h.col + h.len + 80)}`;
+    };
+    return html`<div class="side-head"><span>Search</span></div>
+      <div class="search-box">
+        <input type="search" placeholder="Search in files" .value=${this.searchQ} @input=${(e: Event) => (this.searchQ = (e.target as HTMLInputElement).value)} />
+        <div class="opts">${opt("caseSensitive", "Aa", "Match case")}${opt("wholeWord", "ab", "Whole word")}${opt("regex", ".*", "Regular expression")}</div>
+      </div>
+      <div class="search-results">
+        ${typeof r === "string"
+          ? r ? html`<p class="hint">${r}</p>` : html`<p class="dim">Text in every file of the project (not dist/, build/ or target/).</p>`
+          : html`<p class="dim">${r.hits.length}${r.truncated ? "+" : ""} result${r.hits.length === 1 ? "" : "s"} in ${byFile.size} file${byFile.size === 1 ? "" : "s"}</p>
+            ${[...byFile].map(([path, hits]) => html`<div class="sr-file" title=${path}>${fileIcon(path)} ${baseName(path)} <span class="dim">${dirName(path) || "/"}</span> <span class="count">${hits.length}</span></div>
+              ${hits.slice(0, 50).map((h) => html`<div class="sr-hit" @click=${() => this.openAt(h.path, h.line, h.col)}><span class="dim">${h.line}</span> ${snippet(h)}</div>`)}`)}`}
+      </div>`;
+  }
+
+  /** The servers the preview can show: the app (Python/Java) or the guest's vite dev. */
+  #ports(): { label: string; port: number; state: string }[] {
+    const out: { label: string; port: number; state: string }[] = [];
+    if (this.#app && this.appState !== "off") out.push({ label: this.#app.spec.label, port: this.#app.spec.port, state: this.appState });
+    if (this.devState !== "off") out.push({ label: "vite dev", port: 5173, state: this.devState });
+    return out;
+  }
+
+  #renderPorts() {
+    const ports = this.#ports();
+    return html`<div class="side-head"><span>Ports in use</span></div>
+      <div class="side-body">
+        ${ports.length
+          ? ports.map((p) => html`<div class="port">
+              <div><strong>${p.port}</strong> · ${p.label} <span class="dim">${p.state === "on" ? "" : p.state}</span></div>
+              <div class="row"><button @click=${() => this.previewGo("/")}>Show in preview</button>
+                <button @click=${() => this.popOutPreview("/preview/")}>New tab</button>
+                <button @click=${() => this.stopAll()}>Stop</button></div></div>`)
+          : html`<p class="dim">No server is running. <strong>▶ Run</strong> starts the project's server (vite dev, Django, Spring Boot,
+              Micronaut); the preview shows it.</p>`}
+      </div>`;
+  }
+
+  #renderSettings() {
+    const toggle = (name: SettingName, label: string, hint: string) => html`<label class="check" title=${hint}>
+      <input type="checkbox" .checked=${setting(name)} @change=${() => (toggleSetting(name), this.requestUpdate())} /> ${label}</label>`;
+    return html`<div class="side-head"><span>Settings</span>${helpLink("keys", "Keyboard shortcuts")}</div>
+      <div class="side-body settings">
+        <h4>Appearance</h4>
+        <span class="runtimes" role="radiogroup">${(["system", "light", "dark"] as ThemeChoice[]).map((t) => html`<button role="radio" aria-checked=${t === this.themePick}
+          class=${t === this.themePick ? "on" : ""} @click=${() => this.#setTheme(t)}>${t === "system" ? "System" : t === "light" ? "Light" : "Dark"}</button>`)}</span>
+        <h4>Editor</h4>
+        ${toggle("formatOnSave", `Format on save (${MOD}+S)`, "Prettier formats TS, JS, JSON, CSS, HTML, Markdown and YAML when you save")}
+        <h4>Linux</h4>
+        ${toggle("autoboot", "Boot Linux when the page opens", "Off: boot it with ▶ Run or a terminal")}
+        ${toggle("autoinstall", "npm install for a new Node project", "Once per project; node_modules stays in this browser")}
+        <h4>Connections</h4>
+        <div class="row"><button class="net ${this.netState}" @click=${() => ((this.netTest = ""), (this.netDialog = true))}>${this.#netLabel()}</button></div>
+        <div class="row"><button @click=${() => this.toggleMcp()}>MCP: ${this.mcpState}</button></div>
+        <p class="dim">MCP lets AI agents use this IDE through a local js-bridge-mcp server.</p>
+        <p class="dim">GitHub: ${this.ghUser ? html`signed in as <strong>${this.ghUser}</strong>` : "not signed in (the project dialog's Import tab)"}</p>
+        <h4>Project</h4>
+        <div class="row wrap"><button @click=${() => this.renameProject()}>Rename…</button><button @click=${() => this.forkProject()}>Fork</button>
+          <button @click=${() => downloadZip(this.project, "", "project")}>Download .zip</button></div>
+      </div>`;
+  }
+
+  #renderSide() {
+    switch (this.side) {
+      case "files": return this.#renderFiles();
+      case "search": return this.#renderSearch();
+      case "ports": return this.#renderPorts();
+      case "settings": return this.#renderSettings();
+      default: return nothing;
+    }
+  }
+
+  #renderActivity() {
+    const btn = (p: SidePanel, icon: string, label: string, badge?: number) => html`<button class="act ${this.side === p ? "on" : ""}" title=${label}
+      aria-label=${label} aria-pressed=${this.side === p} @click=${() => this.#toggleSide(p)}>${icon}${badge ? html`<span class="badge">${badge}</span>` : nothing}</button>`;
+    return html`<nav class="activity">
+      ${btn("files", "❐", `Files (${MOD}+Shift+E)`)}
+      ${btn("search", "⌕", `Search (${MOD}+Shift+F)`)}
+      ${btn("ports", "⇄", "Ports in use", this.#ports().filter((p) => p.state === "on").length)}
+      <span class="spacer"></span>
+      ${btn("settings", "⚙", "Settings")}
+      <button class="act" title=${isDark() ? "Light theme" : "Dark theme"} @click=${() => this.#setTheme(isDark() ? "light" : "dark")}>${isDark() ? "☀" : "☾"}</button>
+    </nav>`;
+  }
+
+  // --- editor tabs, preview bar, bottom panel, status bar -----------------------------------
+
+  #renderTabs() {
+    const md = isMarkdown(this.current);
+    return html`<div class="tabs" role="tablist">
+      ${this.tabs.map((p) => html`<div role="tab" class="tab ${p === this.current ? "on" : ""}" aria-selected=${p === this.current} title=${p}
+        @click=${() => this.open(p)} @auxclick=${(e: MouseEvent) => e.button === 1 && this.closeTab(p)} @contextmenu=${(e: MouseEvent) => this.#tabMenu(p, e)}>
+        ${fileIcon(p)}<span>${baseName(p)}</span>
+        <button class="x" aria-label="Close ${baseName(p)}" @click=${(e: Event) => (e.stopPropagation(), this.closeTab(p))}>×</button></div>`)}
+      <span class="spacer"></span>
+      <span class="tab-tools">
+        ${md ? html`<button class=${this.mdPreview ? "on" : ""} data-tip="Show the rendered page / the source" @click=${() => (this.mdPreview = !this.mdPreview)}>${this.mdPreview ? "Source" : "Preview"}</button>` : nothing}
+        <button data-tip="Format document (Shift+Alt+F)" ?disabled=${!canFormat(this.current)} @click=${() => this.formatDocument()}>{ }</button>
+      </span>
+    </div>`;
+  }
+
+  #renderPreviewBar() {
+    return html`<div class="pane-title preview-bar">
+      <button data-tip="Back" ?disabled=${this.#navAt <= 0} @click=${() => this.#previewBack(-1)}>‹</button>
+      <button data-tip="Forward" ?disabled=${this.#navAt >= this.#nav.length - 1} @click=${() => this.#previewBack(1)}>›</button>
+      <button data-tip="Reload the preview" @click=${() => this.reloadPreview()}>⟳</button>
+      <form class="addr" @submit=${(e: SubmitEvent) => { e.preventDefault(); this.previewGo(String(new FormData(e.target as HTMLFormElement).get("a"))); }}>
+        <span class="dim">${this.#previewLabel()}</span>
+        <input name="a" .value=${this.previewAddr} spellcheck="false" aria-label="Preview address" />
+      </form>
+      <button data-tip="Open the preview in a new tab" @click=${() => this.popOutPreview()}>⧉</button>
+      ${helpLink("preview", "About the preview")}
+    </div>`;
+  }
+
+  #renderBottomTabs() {
+    const errs = this.consoleLines.filter((l) => l.level === "error").length;
+    const tab = (id: "log" | "console" | "problems", label: unknown) => html`<button role="tab" class="btab ${this.bottomTab === id ? "on" : ""}"
+      aria-selected=${this.bottomTab === id} @click=${() => (this.bottomTab = id)}>${label}</button>`;
+    const probErr = this.problems.filter((p) => p.severity === "error").length;
+    return html`<div class="ptabs" role="tablist">
+      ${tab("log", "Build log")}
+      ${tab("console", html`Console${this.consoleLines.length ? html` <span class="count ${errs ? "err" : ""}">${this.consoleLines.length}</span>` : nothing}`)}
+      ${tab("problems", html`Problems${this.problems.length ? html` <span class="count ${probErr ? "err" : ""}">${this.problems.length}</span>` : nothing}`)}
+      <span class="spacer"></span>
+      ${this.bottomTab === "log" ? html`<button class="icon" data-tip="Clear the build log" @click=${() => (this.querySelector("#log")!.textContent = "")}>⌫</button>` : nothing}
+      ${this.bottomTab === "console" ? html`<button class="icon" data-tip="Clear the console" @click=${() => (this.consoleLines = [])}>⌫</button>` : nothing}
+    </div>`;
+  }
+
+  #renderConsole() {
+    return html`<div class="console" ?hidden=${this.bottomTab !== "console"}>
+      ${this.consoleLines.length
+        ? this.consoleLines.map((l) => html`<div class="cl ${l.level}">${l.n > 1 ? html`<span class="count">${l.n}</span>` : nothing}${l.text}</div>`)
+        : html`<p class="dim">The preview's console.log, warnings and errors show here.</p>`}
+    </div>`;
+  }
+
+  #renderProblems() {
+    return html`<div class="problems" ?hidden=${this.bottomTab !== "problems"}>
+      ${this.problems.length
+        ? this.problems.map((p) => html`<div class="pr ${p.severity}" @click=${() => this.openAt(p.file, p.line, p.col)}>
+            <span class="sev">${p.severity === "error" ? "✗" : "⚠"}</span> ${p.message.split("\n")[0]}
+            <span class="dim">${p.file.slice(1)}:${p.line}</span></div>`)
+        : html`<p class="dim">${this.runtime === "node" ? "No TypeScript problems." : "TypeScript checks run for Node projects; Java and Python errors show in the build log."}</p>`}
+    </div>`;
+  }
+
+  #renderTermTabs() {
+    void this.termRev;
+    const t = this.#terms;
+    return html`<div class="ptabs" role="tablist">
+      ${t?.tabs.map((x) => html`<button role="tab" class="btab ${x.id === t.active ? "on" : ""}" @click=${() => t.show(x.id)}>${x.label}${t.tabs.length > 1 && x.id !== t.tabs[0].id
+        ? html`<span class="x" role="button" aria-label="Close ${x.label}" @click=${(e: Event) => (e.stopPropagation(), t.close(x.id))}>×</span>` : nothing}</button>`)}
+      <button class="icon" data-tip="New terminal" @click=${() => this.newTerminal()}>+</button>
+    </div>`;
+  }
+
+  #renderStatus() {
+    const app = this.#ports().find((p) => p.state === "on");
+    return html`<div class="statusbar">
+      <span title="Your files are saved in this browser">${this.saveState === "saving" ? "● Saving…" : "✓ Saved"}</span>
+      <span>${RUNTIMES[this.runtime].label}</span>
+      <span>Linux: ${this.linuxState}</span>
+      ${app ? html`<button class="link-btn" @click=${() => this.showSide("ports")}>Port ${app.port} · ${app.label}</button>` : nothing}
+      <span class="spacer"></span>
+      ${this.runtime === "node" && this.diagSummary ? html`<button class="link-btn" @click=${() => (this.bottomTab = "problems")}>${this.diagSummary}</button>` : nothing}
+      <button class="link-btn" @click=${() => ((this.netTest = ""), (this.netDialog = true))}>${this.#netLabel()}</button>
+      ${this.mcpState !== "off" ? html`<span>MCP: ${this.mcpState}</span>` : nothing}
+    </div>`;
+  }
+
+  #renderGallery() {
+    const node = this.galleryGroup === "Frontend";
+    const create = async (id: TemplateId) => {
+      const form = this.querySelector<HTMLFormElement>("form.gallery-opts")!;
+      const fd = new FormData(form);
+      this.busyMsg = "Creating…";
+      try {
+        await this.newProject({ template: id, name: String(fd.get("name") || "my-app"), strict: fd.get("strict") === "on", mcp: fd.get("mcp") === "on" });
+        this.dialog = false;
+      } finally {
+        this.busyMsg = "";
+      }
+    };
+    const runtimeNote = { Frontend: "Builds in the page in well under a second (esbuild); ▶ Run starts Vite in Linux.",
+      Python: "Python 3 and pip come from Alpine; packages go into a venv per project, kept in this browser.",
+      Java: "OpenJDK 21 (and Gradle for Spring Boot and Micronaut) come from Alpine the first time (a few minutes), then stay in this browser." }[this.galleryGroup];
+    return html`<div class="gallery">
+      <form class="gallery-opts" @submit=${(e: Event) => e.preventDefault()}>
+        <label>Project name <input name="name" value="my-app" required /></label>
+        ${node ? html`<label class="check"><input type="checkbox" name="strict" checked /> strict TypeScript</label>
+          <label class="check"><input type="checkbox" name="mcp" /> register MCP tools</label>` : nothing}
+      </form>
+      <div class="cats" role="tablist">${TEMPLATE_GROUPS.map((g) => html`<button role="tab" aria-selected=${g === this.galleryGroup}
+        class=${g === this.galleryGroup ? "on" : ""} @click=${() => (this.galleryGroup = g)}>${g}</button>`)}</div>
+      <div class="cards">${TEMPLATES.filter((t) => t.group === this.galleryGroup).map((t) => html`<button class="card" @click=${() => create(t.id)}
+          title=${t.label}>${fileIcon(t.runtime === "java" ? "x.java" : t.runtime === "python" ? "x.py" : t.id.endsWith("js") ? "x.js" : "x.ts")}
+          <strong>${t.title}</strong><span class="dim">${t.subtitle}</span></button>`)}
+        <button class="card more" @click=${() => (this.dialogTab = "generate")}><strong>More…</strong><span class="dim">create-vite, Spring Initializr, Micronaut Launch</span></button>
+      </div>
+      <p class="dim">${runtimeNote} Link to a template: <code>?template=${TEMPLATES.find((t) => t.group === this.galleryGroup)?.id}</code></p>
+    </div>`;
+  }
+
+  #renderRecent() {
+    return html`<div class="recent">${listProjects().map((p) => html`<div class="recent-item ${p.id === this.project.id ? "on" : ""}">
+        <button class="link" @click=${() => this.switchProject(p.id)}>${p.title}</button>
+        <span class="dim">${p.runtime ? RUNTIMES[p.runtime].label + " · " : ""}${p.source}${p.id === this.project.id ? " · open" : ""} · ${new Date(p.opened).toLocaleString()}</span>
+        <span class="spacer"></span>
+        ${p.id === this.project.id ? nothing : html`<button class="x2" data-tip="Remove from this browser" @click=${() => this.forgetProjectById(p.id)}>×</button>`}
+      </div>`)}</div>
+      <p class="dim">Each project keeps its own files and its own dependencies (node_modules, the Python venv) in this browser, so reopening one skips the slow install.</p>
+      <div class="row"><button @click=${() => this.resetProject()}>Reset the starter project</button></div>`;
+  }
+
+  #renderImport() {
+    return html`<form @submit=${(e: SubmitEvent) => this.#onGitHub(e)}>
+        <h3>GitHub repository</h3>
+        <label>Repository <input name="repo" placeholder="owner/repo, owner/repo#branch, or a github.com/…/tree/… URL" /></label>
+        <button type="submit">Import</button>
+        <p class="dim">Link to a repository: <code>?github=owner/repo/tree/main/some/dir</code> (add <code>&amp;file=/README.md</code> to open a file).</p>
+      </form>
+      <div class="gh-auth">${this.#renderGitHubAuth()}</div>
+      <div>
+        <h3>Zip file</h3>
+        <p class="dim">A zip of a project directory (a single top folder is stripped; node_modules, .git and dist are skipped). You can also drop a .zip onto the IDE.</p>
+        <input type="file" accept=".zip" @change=${(e: Event) => {
+          const f = (e.target as HTMLInputElement).files?.[0];
+          if (f) void this.#importZipFile(f);
+        }} />
+      </div>`;
   }
 
   #renderDialog() {
     if (!this.dialog) return nothing;
+    const tab = (id: IdeApp["dialogTab"], label: string) => html`<button role="tab" aria-selected=${this.dialogTab === id}
+      class=${this.dialogTab === id ? "on" : ""} @click=${() => (this.dialogTab = id)}>${label}</button>`;
     return html`<div class="backdrop" @click=${(e: Event) => e.target === e.currentTarget && (this.dialog = false)}>
-      <div class="dialog">
-        <div class="row"><h2>Projects</h2><span class="spacer"></span>${helpLink("projects", "More about projects")}</div>
-        <div>
-          <h3>Recent</h3>
-          <div class="recent">${listProjects().map((p) => html`<div class="recent-item ${p.id === this.project.id ? "on" : ""}">
-            <button class="link" @click=${() => this.switchProject(p.id)}>${p.title}</button>
-            <span class="dim">${p.runtime ? RUNTIMES[p.runtime].label + " · " : ""}${p.source}${p.id === this.project.id ? " · open" : ""} · ${new Date(p.opened).toLocaleString()}</span>
-            <span class="spacer"></span>
-            ${p.id === this.project.id ? nothing : html`<button class="x2" data-tip="Remove from this browser" @click=${() => this.forgetProjectById(p.id)}>×</button>`}
-          </div>`)}</div>
-          <p class="dim">Each project keeps its own files and its own dependencies (node_modules, the Python venv) in this browser, so reopening one skips the slow install.</p>
-        </div>
-        <form @submit=${(e: SubmitEvent) => this.#onWizard(e)}>
-          <h3>New project</h3>
-          <div class="row">${this.#renderRuntimeToggle(this.wizardRuntime, (r) => (this.wizardRuntime = r))}</div>
-          <label>Template
-            <select name="template">${TEMPLATES.filter((t) => t.runtime === this.wizardRuntime).map((t) => html`<option value=${t.id}>${t.label}</option>`)}</select>
-          </label>
-          <label>Name <input name="name" value="my-app" required /></label>
-          ${this.wizardRuntime === "node"
-            ? html`<label class="check"><input type="checkbox" name="strict" checked /> strict TypeScript</label>
-                <label class="check"><input type="checkbox" name="mcp" /> register MCP tools with js-bridge-mcp</label>`
-            : html`<p class="dim">${this.wizardRuntime === "python"
-                ? "Python 3 and pip come from Alpine; packages go into a venv per project, kept in this browser."
-                : "OpenJDK 21 (and Gradle for Spring Boot and Micronaut) come from Alpine the first time (a few minutes), then stay in this browser."}</p>`}
-          <button type="submit">Create</button>
-        </form>
-        ${this.#renderGenerate()}
-        <form @submit=${(e: SubmitEvent) => this.#onGitHub(e)}>
-          <h3>Public GitHub repository</h3>
-          <label>Repository <input name="repo" placeholder="owner/repo, owner/repo#branch, or a github.com/…/tree/… URL" /></label>
-          <button type="submit">Import</button>
-        </form>
-        <div class="gh-auth">${this.#renderGitHubAuth()}</div>
-        <div>
-          <h3>Zip file</h3>
-          <p class="dim">A zip of a project directory (a single top folder is stripped; node_modules, .git and dist are skipped). You can also drop a .zip onto the IDE.</p>
-          <input type="file" accept=".zip" @change=${(e: Event) => {
-            const f = (e.target as HTMLInputElement).files?.[0];
-            if (f) void this.#importZipFile(f);
-          }} />
-        </div>
+      <div class="dialog wide" role="dialog" aria-label="Projects">
+        <div class="row"><h2>${this.dialogTab === "recent" ? "Projects" : "New project"}</h2><span class="spacer"></span>${helpLink("projects", "More about projects")}
+          <button class="x2" aria-label="Close" @click=${() => (this.dialog = false)}>×</button></div>
+        <div class="dtabs" role="tablist">${tab("new", "Templates")}${tab("generate", "Generate")}${tab("import", "Import")}${tab("recent", `Recent (${listProjects().length})`)}</div>
+        ${this.dialogTab === "new" ? this.#renderGallery()
+          : this.dialogTab === "generate" ? this.#renderGenerate()
+          : this.dialogTab === "import" ? this.#renderImport()
+          : this.#renderRecent()}
         ${this.busyMsg ? html`<p class="hint">${this.busyMsg}</p>` : nothing}
-        <div class="row"><button @click=${() => this.resetProject()}>Reset the starter project</button><span class="spacer"></span><button @click=${() => (this.dialog = false)}>Close</button></div>
       </div>
     </div>`;
   }
@@ -1672,7 +2206,8 @@ export class IdeApp extends LitElement implements IdeApi {
       if (app) items.push("-", { label: this.appState === "off" ? `Start ${app.label} only` : `Stop ${app.label}`, action: () => this.#toggleApp(), disabled: busy && this.appState === "off", hint: "Without the install and build steps" });
     }
     items.push("-", { label: booted ? "Linux is running" : "Boot Linux", action: () => report(this.bootLinux()), disabled: this.linuxState !== "off" },
-      { label: "Focus the terminal", action: () => this.#term.focus(), hint: "A shell in /work" });
+      { label: "Focus the terminal", action: () => this.#terms.current?.term.focus(), hint: "A shell in /work" },
+      { label: "New terminal", action: () => void this.newTerminal(), hint: "Another shell in /work" });
     return items;
   }
 
@@ -1703,62 +2238,60 @@ export class IdeApp extends LitElement implements IdeApi {
             <code>${this.runError.line}</code>
             <p>${this.runError.hint}</p>
             <div class="row"><button class="primary" @click=${() => void this.run()}>▶ Run again</button>
-              <button @click=${() => this.querySelector("#log")?.scrollTo({ top: 1e9 })}>Show the log</button></div>
+              <button @click=${() => ((this.bottomTab = "log"), this.updateComplete.then(() => this.querySelector("#log")?.scrollTo({ top: 1e9 })))}>Show the log</button></div>
           </div>`
         : nothing}`;
   }
 
   render() {
+    const md = isMarkdown(this.current) && this.mdPreview;
+    this.classList.toggle("no-side", !this.side);
     return html`
       <header>
-        <strong>unplayground</strong>
-        ${tip("Switch projects, create one, or import from GitHub or a zip", html`<button class="project-name" @click=${() => (this.dialog = true)}>${getProject(this.project.id)?.title ?? this.project.id} ▾</button>`)}
+        <strong class="brand">unplayground</strong>
+        ${tip("Switch projects, create one, or import from GitHub or a zip", html`<button class="project-name" @click=${() => ((this.dialogTab = "recent"), (this.dialog = true))}>${getProject(this.project.id)?.title ?? this.project.id} ▾</button>`)}
+        ${tip("A new project from a template, a generator, GitHub or a zip", html`<button @click=${() => ((this.dialogTab = "new"), (this.dialog = true))}>+ New</button>`)}
+        ${tip("Fork: a copy of this project to change freely", html`<button @click=${() => this.forkProject()}>Fork</button>`)}
         ${tip("The project's language: the toolbar shows its commands", this.#renderRuntimeToggle(this.runtime, (r) => void this.setRuntime(r), true))}
         <span class="sep"></span>
         ${this.#renderRunTools()}
         <span class="status">${this.statusText}</span>
         <span class="spacer"></span>
-        <span class="status">${this.runtime === "node" ? this.diagSummary : ""}</span>
-        ${tip("Let AI agents use this IDE through a local js-bridge-mcp server",
-          html`<button @click=${() => this.toggleMcp()}>MCP: ${this.mcpState}</button>`)}
-        ${tip("Linux's network: npm and Alpine packages work out of the box; an optional proxy adds the rest",
-          html`<button class="net ${this.netState}" @click=${() => ((this.netTest = ""), (this.netDialog = true))}>${this.#netLabel()}${this.#needsReboot ? " (reload to apply)" : ""}</button>`)}
-        ${tip("Command palette (Shift Shift)", html`<button class="icon" @click=${() => this.palette()}>⌕</button>`)}
+        ${tip(`Command palette (Shift Shift or ${MOD}+Shift+P)`, html`<button class="icon" @click=${() => this.palette()}>⌕</button>`)}
         ${tip("Help (F1)", html`<button class="icon help-btn" @click=${() => showHelp()}>?</button>`, "left")}
       </header>
-      <aside tabindex="0" class=${this.dropTarget === "" ? "drop" : ""} @keydown=${(e: KeyboardEvent) => this.#treeKey(e)}
-        @contextmenu=${(e: MouseEvent) => this.#menuFor(undefined, e)}
-        @dragover=${(e: DragEvent) => this.#dragOver("", e)} @dragleave=${(e: DragEvent) => e.target === e.currentTarget && (this.dropTarget = undefined)}
-        @drop=${(e: DragEvent) => this.#drop("", e)}>
-        <div class="tree-tools">
-          <span>Files</span>
-          <button data-tip="New file" @click=${() => this.newFile()}>+</button>
-          <button data-tip="New folder" @click=${() => this.newFolder()}>⊞</button>
-          <button data-tip="More: right-click the file area" @click=${(e: MouseEvent) => this.#menuFor(undefined, e)}>⋯</button>
-        </div>
-        ${this.#tree().children.map((c) => this.#renderNode(c, 0))}
-        <div class="tree-hint dim">Right-click for more. Drop files here to add them.</div>
-      </aside>
-      ${this.#split("tree", "x s-tree")}
+      ${this.#renderActivity()}
+      <aside>${this.#renderSide()}</aside>
+      ${this.side ? this.#split("tree", "x s-tree") : html`<div class="s-tree"></div>`}
       <main>
-        <div class="pane-title">${this.current ?? ""}</div>
-        <div id="editor"></div>
+        ${this.#renderTabs()}
+        <div class="editor-wrap">
+          <div id="editor" ?hidden=${!this.current}></div>
+          ${md ? html`<iframe class="md-view" sandbox="allow-popups allow-popups-to-escape-sandbox" title="Markdown preview" .srcdoc=${markdownDoc(this.project.readText(this.current!) ?? "")}></iframe>` : nothing}
+          ${this.current ? nothing : html`<div class="empty-editor">
+            <p><strong>No file open.</strong></p>
+            <p><button class="link" @click=${() => this.quickOpen()}>Go to file</button> <kbd>${MOD}</kbd>+<kbd>P</kbd></p>
+            <p><button class="link" @click=${() => this.showSide("search")}>Search in files</button> <kbd>${MOD}</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd></p>
+            <p><button class="link" @click=${() => this.palette()}>All commands</button> <kbd>Shift</kbd> <kbd>Shift</kbd></p></div>`}
+        </div>
       </main>
       ${this.#split("preview", "x s-preview")}
       <section class="preview">
-        <div class="pane-title">Preview <span class="dim">${this.#previewLabel()}</span>
-          <span class="spacer"></span>
-          <button data-tip="Reload the preview" @click=${() => this.reloadPreview()}>⟳</button>
-          <button data-tip="Pop out: open the preview in a new tab" @click=${() => this.popOutPreview()}>⧉</button>
-          ${helpLink("preview", "About the preview")}</div>
-        <iframe id="preview"></iframe>
+        ${this.#renderPreviewBar()}
+        <iframe id="preview" title="Preview"></iframe>
       </section>
       ${this.#split("bottom", "y s-bottom")}
       <footer>
-        <div id="term"></div>
+        <div class="term-pane">${this.#renderTermTabs()}<div id="terms"></div></div>
         ${this.#split("term", "x")}
-        <pre id="log"></pre>
+        <div class="out-pane">
+          ${this.#renderBottomTabs()}
+          <pre id="log" ?hidden=${this.bottomTab !== "log"}></pre>
+          ${this.#renderConsole()}
+          ${this.#renderProblems()}
+        </div>
       </footer>
+      ${this.#renderStatus()}
       ${this.#renderDialog()}
       ${this.#renderNetDialog()}
     `;

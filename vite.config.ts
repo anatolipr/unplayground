@@ -1,3 +1,5 @@
+import { Readable } from "node:stream";
+import type { ReadableStream as WebStream } from "node:stream/web";
 import { defineConfig, type Plugin } from "vite";
 import { MIRROR_ALLOWED } from "./src/guest-scripts";
 import { proxyInitializr, proxyMaven, proxyPypi, proxyPypiFiles } from "./src/package-proxy";
@@ -12,7 +14,9 @@ const alpineMirror = (): Plugin => ({
       const up = await fetch("https://dl-cdn.alpinelinux.org" + path).catch(() => undefined);
       if (!up?.ok) return void res.writeHead(up?.status ?? 502).end("upstream failed");
       res.writeHead(200, { "Content-Type": up.headers.get("Content-Type") ?? "application/octet-stream", "Cross-Origin-Resource-Policy": "cross-origin" });
-      res.end(Buffer.from(await up.arrayBuffer()));
+      // Streamed, not buffered: apk gives up on a large package (gradle, 137 MB) that shows no progress.
+      if (up.body) Readable.fromWeb(up.body as WebStream).pipe(res);
+      else res.end();
     });
   },
 });
@@ -22,8 +26,12 @@ const packageProxies = (): Plugin => ({
   name: "package-proxies",
   configureServer(server) {
     const send = async (res: import("node:http").ServerResponse, r: Response) => {
-      res.writeHead(r.status, Object.fromEntries(r.headers));
-      res.end(Buffer.from(await r.arrayBuffer()));
+      const headers = Object.fromEntries(r.headers);
+      delete headers["content-length"];
+      delete headers["content-encoding"];
+      res.writeHead(r.status, headers);
+      if (r.body) Readable.fromWeb(r.body as WebStream).pipe(res);
+      else res.end();
     };
     server.middlewares.use("/pypi-files", async (req, res) => send(res, await proxyPypiFiles((req.url ?? "/").split("?")[0])));
     server.middlewares.use("/pypi", async (req, res) => send(res, await proxyPypi((req.url ?? "/").split("?")[0], req.headers.accept)));

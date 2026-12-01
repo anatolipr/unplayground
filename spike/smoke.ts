@@ -82,7 +82,7 @@ if (ui) {
   const paths = () => page.evaluate(() => (window as any).ide.project.paths() as string[]);
   const menu = async (target: string | null, item: string) => {
     if (target) await page.locator(`.node[data-path="${target}"]`).click({ button: "right" });
-    else await page.locator("aside .tree-tools button", { hasText: "⋯" }).click();
+    else await page.locator("aside .tree .tree-hint").click({ button: "right" });
     await page.locator(".ctx-item", { hasText: item }).first().click();
   };
   const answer = async (value: string) => {
@@ -108,7 +108,7 @@ if (ui) {
     await menu("/widgets", "New file");
     await answer("w.ts");
     await page.waitForFunction(() => (window as any).ide.project.read("/widgets/w.ts") !== undefined);
-    console.log("     editor:", await page.locator("main .pane-title").innerText());
+    console.log("     editor:", await page.locator(".tab.on").getAttribute("title"));
   });
   await step("palette (Shift Shift)", async () => {
     await page.locator(".cm-content").click();
@@ -117,7 +117,7 @@ if (ui) {
     await page.waitForSelector(".palette");
     await page.keyboard.type("myel");
     await page.keyboard.press("Enter");
-    await page.waitForFunction(() => document.querySelector("main .pane-title")?.textContent?.includes("my-element.ts"));
+    await page.waitForFunction(() => document.querySelector(".tab.on")?.getAttribute("title")?.includes("my-element.ts"));
     await page.keyboard.press("Shift");
     await page.keyboard.press("Shift");
     await page.keyboard.type("bundle");
@@ -145,10 +145,10 @@ if (linux) {
     console.log("    ", (await log()).match(/Linux up in.*/)?.[0]);
   });
   await step("shell works", async () => {
-    await page.locator("#term").click();
+    await page.locator("#terms").click();
     await page.keyboard.type("echo SMOKE-$((6*7)); uname -m; ls /work\n");
-    await page.waitForFunction(() => /SMOKE-42/.test(document.querySelector("#term")?.textContent ?? ""), null, { timeout: 20_000 });
-    const t = await page.locator("#term .xterm-rows").innerText();
+    await page.waitForFunction(() => /SMOKE-42/.test(document.querySelector("#terms")?.textContent ?? ""), null, { timeout: 20_000 });
+    const t = await page.locator("#terms .term:not([hidden]) .xterm-rows").innerText();
     console.log("     " + t.split("\n").filter((l) => l.trim()).slice(-4).join(" | "));
   });
 }
@@ -242,9 +242,10 @@ if (dev) {
 }
 if (mcp) {
   await step("mcp connect", async () => {
+    await page.click('.activity .act[aria-label="Settings"]');
     await page.click("text=MCP: off");
-    await page.waitForFunction(() => /MCP: connected/.test(document.querySelector("header")!.textContent!), null, { timeout: 15_000 });
-    console.log("    ", await page.locator("header button", { hasText: "MCP:" }).innerText());
+    await page.waitForFunction(() => /MCP: connected/.test(document.querySelector(".statusbar")!.textContent!), null, { timeout: 15_000 });
+    console.log("    ", await page.locator("aside button", { hasText: "MCP:" }).innerText());
   });
   if (process.argv.includes("--hold")) {
     console.log("     holding the page open for 10 minutes (Ctrl-C to end)");

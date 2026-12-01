@@ -115,8 +115,15 @@ const TOPICS: { id: string; title: string; body: TemplateResult }[] = [
     id: "keys",
     title: "Keyboard",
     body: html`<table class="keys">
-      <tr><td><kbd>Shift</kbd> <kbd>Shift</kbd></td><td>Command palette: every command, and every file to open</td></tr>
-      <tr><td><kbd>${MOD}</kbd>+<kbd>S</kbd></td><td>Bundle (or push to vite dev)</td></tr>
+      <tr><td><kbd>Shift</kbd> <kbd>Shift</kbd> or <kbd>${MOD}</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd></td><td>Command palette: every command, and every file to open</td></tr>
+      <tr><td><kbd>${MOD}</kbd>+<kbd>P</kbd></td><td>Go to file</td></tr>
+      <tr><td><kbd>${MOD}</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd></td><td>Search in files</td></tr>
+      <tr><td><kbd>${MOD}</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd></td><td>Files</td></tr>
+      <tr><td><kbd>${MOD}</kbd>+<kbd>B</kbd></td><td>Show or hide the side panel</td></tr>
+      <tr><td><kbd>${MOD}</kbd>+<kbd>S</kbd></td><td>Bundle (or push to vite dev); formats first when "Format on save" is on</td></tr>
+      <tr><td><kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>F</kbd></td><td>Format document (Prettier)</td></tr>
+      <tr><td><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>W</kbd></td><td>Close the editor tab (middle-click a tab works too)</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>Space</kbd></td><td>TypeScript completions (they also appear as you type)</td></tr>
       <tr><td><kbd>F2</kbd></td><td>Rename the selected file</td></tr>
       <tr><td><kbd>Delete</kbd></td><td>Delete the selected file</td></tr>
       <tr><td><kbd>F1</kbd></td><td>This help</td></tr>

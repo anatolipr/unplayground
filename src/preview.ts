@@ -16,8 +16,31 @@ const TYPES: Record<string, string> = {
  */
 export const POPOUT_RELOAD = `<script>if (top === self) new BroadcastChannel("unkernel-ide-preview").onmessage = (e) => e.data === "reload" && location.reload();</script>`;
 
+/**
+ * Inside the IDE's iframe, the preview reports to the IDE: its console
+ * (log, info, warn, error, debug), uncaught errors and rejections, and its
+ * address after each navigation (also pushState), for the Console tab and
+ * the address bar. Messages: { __preview: "console" | "nav", level, text }.
+ */
+export const PREVIEW_HOOK = `<script>(() => {
+  if (parent === self) return;
+  const fmt = (a) => { try { return typeof a === "string" ? a : a instanceof Error ? (a.stack || String(a)) : JSON.stringify(a); } catch { return String(a); } };
+  const send = (kind, level, args) => { try { parent.postMessage({ __preview: kind, level, text: args.map(fmt).join(" ") }, location.origin); } catch {} };
+  for (const l of ["log", "info", "warn", "error", "debug"]) { const o = console[l]; console[l] = (...a) => { send("console", l, a); return o.apply(console, a); }; }
+  addEventListener("error", (e) => send("console", "error", [e.message + (e.filename ? " (" + e.filename.replace(location.origin, "") + ":" + e.lineno + ")" : "")]));
+  addEventListener("unhandledrejection", (e) => send("console", "error", ["Uncaught (in promise)", e.reason]));
+  const nav = () => send("nav", "", [location.pathname + location.search + location.hash]);
+  for (const m of ["pushState", "replaceState"]) { const o = history[m]; history[m] = function (...a) { const r = o.apply(this, a); nav(); return r; }; }
+  addEventListener("popstate", nav);
+  addEventListener("hashchange", nav);
+  nav();
+})();</script>`;
+
+const atHead = (html: string, s: string) => (/<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (m) => m + s) : s + html);
+
+/** dist/ pages: the pop-out reload and the IDE hook, first thing in <head>. */
 export function withPopOutReload(html: string): string {
-  return /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (m) => m + POPOUT_RELOAD) : POPOUT_RELOAD + html;
+  return atHead(html, POPOUT_RELOAD + PREVIEW_HOOK);
 }
 
 export type PreviewSource = { fetch(pathAndQuery: string, req: SwRequest): Promise<Response> } | undefined;
@@ -30,8 +53,14 @@ export function servePreview(project: ProjectFs, source: () => PreviewSource) {
     if (dev) {
       try {
         const res = await dev.fetch(e.data.path, e.data);
-        const body = await res.arrayBuffer();
-        reply({ status: res.status, headers: [...res.headers], body }, [body]);
+        let body = await res.arrayBuffer();
+        const headers = [...res.headers];
+        // The app's own pages get the IDE hook too (console, address bar).
+        if (/text\/html/i.test(res.headers.get("content-type") ?? "") && res.status < 300) {
+          body = new TextEncoder().encode(atHead(new TextDecoder().decode(body), PREVIEW_HOOK)).buffer as ArrayBuffer;
+          for (const h of headers) if (h[0].toLowerCase() === "content-length") h[1] = String(body.byteLength);
+        }
+        reply({ status: res.status, headers, body }, [body]);
       } catch (err) {
         reply({ status: 502, headers: [["content-type", "text/plain"]], body: `guest dev server: ${(err as Error).message}` });
       }

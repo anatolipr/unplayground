@@ -150,7 +150,8 @@ export class Linux {
     const check = await this.vm.exec("apk", ["info", "-e", ...packages]);
     if (check.exitCode === 0) return 0;
     onOut(`$ apk add ${packages.join(" ")}\n`);
-    const code = await this.run(`${community ? `${ENABLE_COMMUNITY}; ` : ""}apk add --no-progress ${packages.join(" ")}`, onOut, { user: "root", signal });
+    // --timeout: a large package (gradle, 137 MB) through the page's network can stall for a while between chunks.
+    const code = await this.run(`${community ? `${ENABLE_COMMUNITY}; ` : ""}apk add --no-progress --timeout 600 ${packages.join(" ")}`, onOut, { user: "root", signal });
     await this.sync();
     return code;
   }

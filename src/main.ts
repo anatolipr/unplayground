@@ -6,6 +6,15 @@ import { servePreview } from "./preview";
 import { ProjectFs } from "./project-fs";
 import { currentProjectId, getProject, openProject, saveProjectMeta } from "./projects";
 import { seed } from "./seed";
+import { linkRequest, openLink } from "./links";
+import "./theme";
+
+// ?template= or ?github=: make that project, then the page switches to it (src/links.ts).
+const link = linkRequest();
+if (link) {
+  await openLink(link);
+  await new Promise(() => {});
+}
 
 const id = currentProjectId();
 const project = new ProjectFs(id);

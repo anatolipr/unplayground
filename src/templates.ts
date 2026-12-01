@@ -12,15 +12,22 @@ export type WizardOptions = {
   mcp: boolean;
 };
 
-export const TEMPLATES: { id: TemplateId; label: string; runtime: RuntimeId }[] = [
-  { id: "lit-ts", label: "Lit + TypeScript", runtime: "node" },
-  { id: "vanilla-ts", label: "Vanilla TypeScript", runtime: "node" },
-  { id: "lit-js", label: "Lit + JavaScript", runtime: "node" },
-  { id: "python-basic", label: "Python script + unittest", runtime: "python" },
-  { id: "python-django", label: "Django REST app", runtime: "python" },
-  { id: "java-basic", label: "Java (javac, no build tool)", runtime: "java" },
-  { id: "java-spring", label: "Spring Boot REST app (Gradle)", runtime: "java" },
-  { id: "java-micronaut", label: "Micronaut REST app (Gradle)", runtime: "java" },
+/** The gallery's sections (new-project dialog). */
+export const TEMPLATE_GROUPS = ["Frontend", "Python", "Java"] as const;
+
+export const TEMPLATES: {
+  id: TemplateId; label: string; runtime: RuntimeId;
+  /** The gallery card: a short name, what you get, and its section. */
+  title: string; subtitle: string; group: (typeof TEMPLATE_GROUPS)[number];
+}[] = [
+  { id: "lit-ts", label: "Lit + TypeScript", runtime: "node", title: "Lit", subtitle: "TypeScript · Vite", group: "Frontend" },
+  { id: "vanilla-ts", label: "Vanilla TypeScript", runtime: "node", title: "Vanilla", subtitle: "TypeScript · Vite", group: "Frontend" },
+  { id: "lit-js", label: "Lit + JavaScript", runtime: "node", title: "Lit", subtitle: "JavaScript · Vite", group: "Frontend" },
+  { id: "python-basic", label: "Python script + unittest", runtime: "python", title: "Python script", subtitle: "Python 3 · unittest", group: "Python" },
+  { id: "python-django", label: "Django REST app", runtime: "python", title: "Django", subtitle: "REST API + page · no database", group: "Python" },
+  { id: "java-basic", label: "Java (javac, no build tool)", runtime: "java", title: "Plain Java", subtitle: "javac · no build tool", group: "Java" },
+  { id: "java-spring", label: "Spring Boot REST app (Gradle)", runtime: "java", title: "Spring Boot", subtitle: "REST API + page · Gradle · JDK 21", group: "Java" },
+  { id: "java-micronaut", label: "Micronaut REST app (Gradle)", runtime: "java", title: "Micronaut", subtitle: "REST API + page · Gradle · JDK 21", group: "Java" },
 ];
 
 const VERSIONS = { lit: "^3.3.3", vite: "^8.4.0", typescript: "~5.9.3" };

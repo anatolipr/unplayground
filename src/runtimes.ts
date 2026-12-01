@@ -379,12 +379,14 @@ export function runPlan(rt: RuntimeId, p: ProjectView): { steps: RunStep[]; app?
 export function explainFailure(output: string, exitCode: number): { line: string; hint: string } {
   const lines = output.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").split("\n").map((l) => l.trimEnd()).filter(Boolean);
   const find = (re: RegExp) => lines.find((l) => re.test(l));
-  const net = find(/fetch failed|Failed to fetch|Could not transfer artifact|Connection (refused|reset)|Temporary failure in name resolution|ECONNRESET|ETIMEDOUT|NewConnectionError|Read timed out|Could not (GET|HEAD) '/i);
+  const net = find(/fetch failed|Failed to fetch|Could not transfer artifact|Connection (refused|reset)|Temporary failure in name resolution|ECONNRESET|ETIMEDOUT|NewConnectionError|Read timed out|Operation timed out|Could not (GET|HEAD) '/i);
   if (net) return { line: net, hint: "A download failed (network). Check your connection and press Run again: finished steps are kept." };
   const mvn = find(/^\[ERROR\] (?!-|To see|Re-run|For more|$)/);
   if (mvn) return { line: mvn, hint: "Maven reported an error. The full output is in the build log." };
   const py = [...lines].reverse().find((l) => /^\w*(Error|Exception)\b.*:/.test(l));
   if (py) return { line: py, hint: "Python raised an error. The traceback is in the build log." };
+  const apk = find(/^ERROR: [\w.+-]+-\d[\w.]*-r\d+: /);
+  if (apk) return { line: apk, hint: "apk could not install a package. Press Run again: the packages already installed are kept." };
   const pip = find(/^ERROR: /);
   if (pip) return { line: pip, hint: "pip could not install the requirements. The full output is in the build log." };
   const javac = find(/\.java:\d+: error:/);

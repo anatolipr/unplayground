@@ -7,6 +7,13 @@ import ts from "typescript";
 export type DiagRequest = { id: number; files: Record<string, string>; tsconfig?: string };
 export type Diag = { file: string; from: number; to: number; severity: "error" | "warning"; message: string };
 export type DiagResult = { id: number; diags: Diag[]; ms: number };
+/** Completions or quick info at `pos` in `path`, whose current text is `text` (the editor may be ahead of the last diagnostics run). */
+export type InfoRequest = { id: number; kind: "complete" | "hover"; path: string; text: string; pos: number };
+export type InfoResult = {
+  id: number;
+  completions?: { from: number; items: { label: string; kind: string; sortText?: string }[] };
+  hover?: { from: number; to: number; text: string; doc?: string };
+};
 
 const libLoaders = import.meta.glob("../node_modules/typescript/lib/lib.*.d.ts", {
   query: "?raw",
@@ -47,8 +54,35 @@ function parseOptions(raw?: string): ts.CompilerOptions {
   return { ...options, noEmit: true, types: [], skipLibCheck: true };
 }
 
-self.onmessage = async (e: MessageEvent<DiagRequest>) => {
+function info(r: InfoRequest): InfoResult {
+  if (files[r.path] !== r.text) {
+    files = { ...files, [r.path]: r.text };
+    versions.set(r.path, (versions.get(r.path) ?? 0) + 1);
+  }
+  if (r.kind === "complete") {
+    const c = service.getCompletionsAtPosition(r.path, r.pos, { includeCompletionsWithInsertText: true });
+    if (!c) return { id: r.id };
+    return { id: r.id, completions: { from: r.pos, items: c.entries.map((x) => ({ label: x.name, kind: x.kind, sortText: x.sortText })) } };
+  }
+  const q = service.getQuickInfoAtPosition(r.path, r.pos);
+  if (!q) return { id: r.id };
+  return {
+    id: r.id,
+    hover: {
+      from: q.textSpan.start,
+      to: q.textSpan.start + q.textSpan.length,
+      text: ts.displayPartsToString(q.displayParts),
+      doc: ts.displayPartsToString(q.documentation) || undefined,
+    },
+  };
+}
+
+self.onmessage = async (e: MessageEvent<DiagRequest | InfoRequest>) => {
   await libsReady;
+  if ("kind" in e.data) {
+    (self as unknown as Worker).postMessage(info(e.data));
+    return;
+  }
   const t0 = performance.now();
   const { id } = e.data;
   for (const [p, text] of Object.entries(e.data.files)) {
