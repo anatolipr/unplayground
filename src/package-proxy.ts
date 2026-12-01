@@ -25,24 +25,42 @@ function plain(status: number, text: string): Response {
   return new Response(text, { status, headers: { ...CORS, "Content-Type": "text/plain" } });
 }
 
-/** GET /pypi/simple/<name>/ from pypi.org, with file links rewritten to http://. */
-export async function proxyPypi(path: string, accept?: string | null): Promise<Response> {
+/** PEP 691: the JSON form of the simple index. pip prefers it. */
+const PYPI_JSON = "application/vnd.pypi.simple.v1+json";
+
+/**
+ * GET /pypi/simple/<name>/ from pypi.org, with file links rewritten to
+ * http://. Always the JSON form: Cloudflare's "Automatic HTTPS Rewrites"
+ * turns http:// links in HTML responses back into https://.
+ */
+export async function proxyPypi(path: string, _accept?: string | null): Promise<Response> {
   if (!PYPI_ALLOWED.test(path)) return plain(403, "not a PyPI simple-index path");
-  const up = await fetch("https://pypi.org" + path, { headers: accept ? { Accept: accept } : {} }).catch(() => undefined);
+  const up = await fetch("https://pypi.org" + path, { headers: { Accept: PYPI_JSON } }).catch(() => undefined);
   if (!up) return plain(502, "pypi.org did not answer");
   if (!up.ok) return plain(up.status, `pypi.org: ${up.status}`);
   const body = (await up.text()).replaceAll("https://files.pythonhosted.org/", "http://files.pythonhosted.org/");
   return new Response(body, {
-    headers: { ...CORS, "Content-Type": up.headers.get("Content-Type") ?? "text/html", "Cache-Control": "public, max-age=600" },
+    headers: { ...CORS, "Content-Type": up.headers.get("Content-Type") ?? PYPI_JSON, "Cache-Control": "public, max-age=600" },
   });
 }
 
-/** GET /maven/maven2/<path> from repo.maven.apache.org. */
+/**
+ * Maven Central, then Google's mirror of it: Maven Central refuses
+ * requests from Cloudflare Workers (403), the mirror does not.
+ */
+const MAVEN_UPSTREAMS = ["https://repo.maven.apache.org", "https://maven-central.storage-download.googleapis.com"];
+
+/** GET /maven/maven2/<path> from Maven Central (or its Google mirror). */
 export async function proxyMaven(path: string): Promise<Response> {
   if (!MAVEN_ALLOWED.test(path)) return plain(403, "not a Maven Central path");
-  const up = await fetch("https://repo.maven.apache.org" + path).catch(() => undefined);
-  if (!up) return plain(502, "repo.maven.apache.org did not answer");
-  if (!up.ok) return plain(up.status, `repo.maven.apache.org: ${up.status}`);
+  let up: Response | undefined;
+  for (const base of MAVEN_UPSTREAMS) {
+    up = await fetch(base + path).catch(() => undefined);
+    // 404 is a real answer (Maven probes for files); anything else, try the next one.
+    if (up && (up.ok || up.status === 404)) break;
+  }
+  if (!up) return plain(502, "Maven Central did not answer");
+  if (!up.ok) return plain(up.status, `Maven Central: ${up.status}`);
   const meta = /maven-metadata\.xml(\.\w+)?$/.test(path);
   return new Response(up.body, {
     headers: {
