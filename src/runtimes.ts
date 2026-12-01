@@ -16,7 +16,7 @@ export type RuntimeId = "node" | "python" | "java";
 export type Action = { id: string; label: string; cmd: string; tip: string };
 
 /** A long-running server in the guest that the preview shows. */
-export type AppSpec = { cmd: string; port: number; label: string };
+export type AppSpec = { cmd: string; port: number; label: string; show?: string };
 
 export type ProjectView = {
   id: string;
@@ -121,6 +121,7 @@ const python: Runtime = {
       ? `{ cmp -s requirements.txt ${stamp} || { pip install -q -r requirements.txt && cp requirements.txt ${stamp}; }; } && `
       : "";
     return {
+      show: "python manage.py runserver 127.0.0.1:8000",
       cmd: inVenv(p, `${install}exec python manage.py runserver 127.0.0.1:8000`),
       port: 8000,
       label: "Django",
@@ -205,6 +206,7 @@ function javaApp(p: ProjectView): AppSpec | undefined {
   const flags = isSpring(p) ? "--server.address=127.0.0.1 --server.port=8080 --spring.main.lazy-initialization=true" : "";
   const props = isMicronaut(p) ? "-Dmicronaut.server.host=127.0.0.1 -Dmicronaut.server.port=8080" : "";
   return {
+    show: `java -jar target/*.jar${isSpring(p) ? " --server.port=8080" : ""}`,
     cmd: `{ ${fresh} && echo "target/ is up to date: skipping mvn package"; } || mvn -B package -Dmaven.test.skip=true || exit 1; exec java ${JVM} ${props} -jar ${JAR} ${flags}`,
     port: 8080,
     label: isSpring(p) ? "Spring Boot" : "Micronaut",
@@ -248,7 +250,7 @@ export function appFor(rt: RuntimeId, p: ProjectView): AppSpec | undefined {
 // --- Run: one button, every step in order ---------------------------------------------
 
 /** One step of Run. `cmd` runs in /work; a step without cmd is done by the IDE (Linux, packages, the app server). */
-export type RunStep = { id: string; label: string; cmd?: string; hint?: string };
+export type RunStep = { id: string; label: string; cmd?: string; hint?: string; /** The command as a person would type it (shown; cmd has the setup around it). */ show?: string };
 
 /**
  * What Run does for a Python or Java project: its steps (each skips itself
@@ -267,31 +269,32 @@ export function runPlan(rt: RuntimeId, p: ProjectView): { steps: RunStep[]; app?
       const stamp = `${v}/.requirements.txt`;
       const req = has(p, "/requirements.txt") ? "requirements.txt" : "pyproject.toml";
       steps.push({
-        id: "deps", label: "Dependencies",
+        id: "deps", label: "Dependencies", show: pyInstall(p),
         cmd: inVenv(p, `if cmp -s ${req} ${stamp}; then echo "Dependencies are up to date."; else ${pyInstall(p)} && cp ${req} ${stamp}; fi`),
         hint: "pip installs the packages in requirements.txt into the project's venv. The first time takes a minute or two.",
       });
     }
     if (app) return { steps, app };
     const run = act("run");
-    return { steps, finalCmd: run && { id: "run", label: run.label, cmd: run.cmd } };
+    const main = ["/main.py", "/app.py"].find((m) => has(p, m));
+    return { steps, finalCmd: run && { id: "run", label: run.label, cmd: run.cmd, show: main && `python3 ${main.slice(1)}` } };
   }
   if (rt === "java") {
     const build = act("build");
     if (has(p, "/pom.xml")) {
       const fresh = `[ -n "$(ls target/*.jar 2>/dev/null)" ] && [ -z "$(find src pom.xml -newer ${JAR} -type f 2>/dev/null | head -1)" ]`;
       steps.push({
-        id: "build", label: "Build (Maven)",
+        id: "build", label: "Build (Maven)", show: "mvn -B package -Dmaven.test.skip=true",
         // -Dmaven.test.skip: tests are not even compiled (Test does that); -DskipTests still compiles them.
         cmd: withJdk(p, `if ${fresh}; then echo "target/ is up to date."; else mvn -B package -Dmaven.test.skip=true; fi`),
         hint: "Maven compiles and packages the app. The first build downloads dependencies from Maven Central (several minutes); later builds reuse them.",
       });
       if (app) return { steps, app };
-      return { steps, finalCmd: { id: "run", label: "Run", cmd: withJdk(p, `java ${JVM} -jar ${JAR}`) } };
+      return { steps, finalCmd: { id: "run", label: "Run", cmd: withJdk(p, `java ${JVM} -jar ${JAR}`), show: "java -jar target/*.jar" } };
     }
-    if (build) steps.push({ id: "build", label: "Compile (javac)", cmd: build.cmd, hint: "javac compiles every .java file into out/." });
+    if (build) steps.push({ id: "build", label: "Compile (javac)", cmd: build.cmd, show: "javac -d out $(find . -name '*.java')", hint: "javac compiles every .java file into out/." });
     const main = mainClass(p);
-    return { steps, finalCmd: main ? { id: "run", label: `Run ${main}`, cmd: withJdk(p, `java ${JVM} -cp out ${main}`) } : undefined };
+    return { steps, finalCmd: main ? { id: "run", label: `Run ${main}`, cmd: withJdk(p, `java ${JVM} -cp out ${main}`), show: `java -cp out ${main}` } : undefined };
   }
   return { steps, app };
 }

@@ -15,7 +15,8 @@ const restPage = (title: string, stack: string) => `<!doctype html>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>${title}</title>
     <style>
-      :root { font-family: system-ui, sans-serif; color-scheme: light dark; }
+      /* Canvas/CanvasText follow the light or dark scheme, so the page never shows light text on a light background. */
+      :root { font-family: system-ui, sans-serif; color-scheme: light dark; background: Canvas; color: CanvasText; }
       body { margin: 0; padding: 24px; max-width: 640px; }
       form { display: flex; gap: 8px; margin: 16px 0; }
       input, button { font: inherit; padding: 6px 10px; }

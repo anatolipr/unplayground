@@ -101,7 +101,7 @@ export class IdeApp extends LitElement implements IdeApi {
     running: { state: true },
   };
   /** Run (the toolbar's main button): its steps and how far it got; the last failure, explained. */
-  declare private runSteps: { id: string; label: string; state: "todo" | "run" | "ok" | "fail"; hint?: string; ms?: number }[];
+  declare private runSteps: { id: string; label: string; state: "todo" | "run" | "ok" | "fail"; hint?: string; ms?: number; show?: string }[];
   declare private runError: { step: string; line: string; hint: string } | undefined;
   declare private running: boolean;
   #runAbort: AbortController | undefined;
@@ -731,7 +731,12 @@ export class IdeApp extends LitElement implements IdeApi {
   }
 
   /** Run one of the runtime's actions (by id) in the guest; resolves with its exit code and output. */
-  async runAction(id: string): Promise<{ exitCode: number; output: string }> {
+  runAction(id: string): Promise<{ exitCode: number; output: string }> {
+    const a = this.actions().find((x) => x.id === id);
+    return this.#shown(a?.label ?? id, a && this.runtime !== "node" ? a.tip : undefined, () => this.#runAction(id));
+  }
+
+  async #runAction(id: string): Promise<{ exitCode: number; output: string }> {
     if (this.runtime === "node") {
       if (id === "bundle") {
         const r = await this.bundleFast();
@@ -771,8 +776,13 @@ export class IdeApp extends LitElement implements IdeApi {
   }
 
   /** Start the project's server and show it in the preview (Node: vite dev; Python/Java: the app's server). */
-  async startApp() {
+  startApp(): Promise<void> {
     if (this.runtime === "node") return this.startDevServer();
+    const app = appFor(this.runtime, this.#view());
+    return this.#shown(`Start ${app?.label ?? "the app"}`, app?.show, () => this.#startApp());
+  }
+
+  async #startApp() {
     if (this.appState !== "off") return;
     const spec = appFor(this.runtime, this.#view());
     if (!spec) throw new Error(`this ${RUNTIMES[this.runtime].label} project has no server to start (add "app": { "cmd", "port" } to /unplayground.json)`);
@@ -852,30 +862,30 @@ export class IdeApp extends LitElement implements IdeApi {
     const ok = { code: 0, output: "" };
     const guest = (cmd: string) => async () => ({ code: await this.#linux!.run(cmd, out, { signal: abort.signal }), output });
     const steps: Step[] = [
-      { id: "linux", label: "Linux", exec: async () => (await this.bootLinux(), ok) },
+      { id: "linux", label: "Linux", show: "boot Alpine Linux (unkernel)", exec: async () => (await this.bootLinux(), ok) },
     ];
     if (rt === "node") {
       steps.push(
-        { id: "install", label: "npm install", hint: "Installs package.json's dependencies (about 1.5 min the first time; kept in this browser).", exec: async () => {
+        { id: "install", label: "npm install", show: "npm install", hint: "Installs package.json's dependencies (about 1.5 min the first time; kept in this browser).", exec: async () => {
           const key = `unkernel-ide.npm-stamp.${this.project.id}`;
           if ((await this.#linux!.hasNodeModules()) && localStorage.getItem(key) === this.#pkgStamp()) return (out("node_modules is up to date.\n"), ok);
           const code = await this.npm("install");
           if (code === 0) localStorage.setItem(key, this.#pkgStamp());
           return { code, output: this.logText().slice(-4000) };
         } },
-        { id: "app", label: "vite dev", hint: "Vite's dev server in Linux; the preview shows it, with hot reload.", exec: async () => {
+        { id: "app", label: "vite dev", show: "vite dev", hint: "Vite's dev server in Linux; the preview shows it, with hot reload.", exec: async () => {
           if (this.devState === "on") return (await this.reloadPreview(), ok);
           await this.startDevServer();
           return ok;
         } },
       );
     } else {
-      steps.push({ id: "packages", label: label, hint: `Installs ${RUNTIMES[rt].packages(view).join(" ")} with apk the first time; this browser keeps it.`,
+      steps.push({ id: "packages", label: label, show: `apk add ${RUNTIMES[rt].packages(view).join(" ")}`, hint: `Installs ${RUNTIMES[rt].packages(view).join(" ")} with apk the first time; this browser keeps it.`,
         exec: async () => ({ code: await this.#linux!.ensurePackages(RUNTIMES[rt].packages(view), RUNTIMES[rt].community, out, abort.signal), output }) });
       for (const s of plan!.steps) steps.push({ ...s, exec: guest(s.cmd!) });
       if (plan!.app) {
         const app = plan!.app;
-        steps.push({ id: "app", label: `Start ${app.label}`, hint: `Runs ${app.label} on port ${app.port}; the preview shows it.`, exec: async () => {
+        steps.push({ id: "app", label: `Start ${app.label}`, show: app.show, hint: `Runs ${app.label} on port ${app.port}; the preview shows it.`, exec: async () => {
           if (this.appState !== "off") await this.stopApp();
           await this.startApp();
           return ok;
@@ -884,7 +894,7 @@ export class IdeApp extends LitElement implements IdeApi {
         steps.push({ ...plan!.finalCmd, hint: "Runs the program; its output is in the build log.", exec: guest(plan!.finalCmd.cmd!) });
       }
     }
-    this.runSteps = steps.map((s) => ({ id: s.id, label: s.label, state: "todo", hint: s.hint }));
+    this.runSteps = steps.map((s) => ({ id: s.id, label: s.label, state: "todo", hint: s.hint, show: s.show }));
     let started = 0;
     const mark = (id: string, state: "run" | "ok" | "fail") => {
       if (state === "run") started = performance.now();
@@ -898,6 +908,7 @@ export class IdeApp extends LitElement implements IdeApi {
       for (const s of steps) {
         if (abort.signal.aborted) throw new Error("stopped");
         mark(s.id, "run");
+        this.#termEcho(`\r\n\x1b[1;36m▶ ${s.label}\x1b[0m${s.show ? `  \x1b[2m$ ${s.show}\x1b[0m` : ""}\r\n`);
         output = "";
         let r: { code: number; output: string };
         try {
@@ -915,15 +926,19 @@ export class IdeApp extends LitElement implements IdeApi {
           const why = explainFailure(r.output, r.code);
           this.runError = { step: s.label, ...why };
           this.log(`✗ ${s.label} failed (exit ${r.code}): ${why.line}`);
+          this.#termEcho(`\x1b[1;31m✗ ${s.label} failed (exit ${r.code}): ${why.line}\x1b[0m\r\n`);
           return { ok: false, step: s.id, error: why.line, hint: why.hint };
         }
         mark(s.id, "ok");
       }
       this.log(`✓ Run done in ${secs(t0)}`);
+      this.#termEcho(`\x1b[1;32m✓ Run done in ${secs(t0)}\x1b[0m\r\n`);
       return { ok: true };
     } finally {
       this.running = false;
       this.#runAbort = undefined;
+      // A fresh prompt under Run's output in the terminal.
+      void this.#pty?.write("\n");
       // The status page shows the result (done or failed) unless the app's server took over the preview.
       if (rt !== "node" && this.appState !== "on") void this.reloadPreview();
     }
@@ -936,14 +951,18 @@ export class IdeApp extends LitElement implements IdeApi {
     if (this.devState !== "off") await this.stopDevServer().catch(() => {});
   }
 
-  /** What the preview shows for Python/Java while nothing serves it: what to press, or Run's progress. */
-  #statusPage(): Response {
+  /**
+   * What the preview shows for Python/Java while nothing serves it: what to
+   * press, Run's progress, the error, or Done. The page fetches its body
+   * (__status) once a second and swaps it in place: no reload, no flashing.
+   */
+  #statusPage(fragment = false): Response {
     const esc = (s: string) => s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]!);
     const app = appFor(this.runtime, this.#view());
     const what = app ? `${app.label} (port ${app.port})` : "the program (its output goes to the build log)";
     const icon = { todo: "○", run: "◌", ok: "✓", fail: "✗" } as const;
     const steps = this.runSteps.length
-      ? `<ol>${this.runSteps.map((s) => `<li class="${s.state}"><b>${icon[s.state]}</b> ${esc(s.label)}${s.state === "run" && s.hint ? `<div class="h">${esc(s.hint)}</div>` : ""}</li>`).join("")}</ol>`
+      ? `<ol>${this.runSteps.map((s) => `<li class="${s.state}"><b>${icon[s.state]}</b> ${esc(s.label)}${s.ms !== undefined && s.ms >= 1000 ? ` <span class="t">${fmtMs(s.ms)}</span>` : ""}${s.show ? `<code>$ ${esc(s.show)}</code>` : ""}${s.state === "run" && s.hint ? `<div class="h">${esc(s.hint)}</div>` : ""}</li>`).join("")}</ol>`
       : "";
     const body = this.runError
       ? `<h1>✗ ${esc(this.runError.step)} failed</h1><pre>${esc(this.runError.line)}</pre><p>${esc(this.runError.hint)}</p>${steps}`
@@ -952,11 +971,15 @@ export class IdeApp extends LitElement implements IdeApi {
         : this.runSteps.length && this.runSteps.every((s) => s.state === "ok")
           ? `<h1>✓ Done</h1>${steps}<p>The program's output is in the build log (bottom right). Press <b>▶ Run</b> to run it again.</p>`
         : `<h1>${esc(RUNTIMES[this.runtime].label)} project</h1><p>Press <b>▶ Run</b> in the toolbar to start ${esc(what)}.</p><p class="h">Run installs what is needed and builds first. The first run takes longest; later runs reuse everything.</p>`;
-    const html = `<!doctype html><meta charset="utf-8">${this.running ? `<meta http-equiv="refresh" content="2">` : ""}<style>
+    if (fragment) return new Response(body, { headers: { "content-type": "text/html" } });
+    const html = `<!doctype html><meta charset="utf-8"><style>
       body{font:15px system-ui,sans-serif;margin:32px;color:#333;max-width:620px}h1{font-size:20px}ol{list-style:none;padding:0}li{padding:4px 0}
       li.ok b{color:#2a7}li.fail b{color:#c33}li.run{font-weight:600}li.run b{display:inline-block;animation:s 1s linear infinite}.h{color:#777;font-weight:normal;font-size:13px;margin:2px 0 0 22px}
       pre{background:#f4f4f4;padding:10px;white-space:pre-wrap}@keyframes s{to{transform:rotate(360deg)}}
-      @media(prefers-color-scheme:dark){body{background:#1e2127;color:#ddd}pre{background:#2c313a}}</style>${body}`;
+      li code{display:block;margin:2px 0 0 22px;font:12px ui-monospace,Menlo,monospace;color:#555;font-weight:normal}.t{color:#999;font-weight:normal;font-size:12px}
+      @media(prefers-color-scheme:dark){body{background:#1e2127;color:#ddd}pre{background:#2c313a}li code{color:#aab}}</style>
+      <div id="s">${body}</div>
+      <script>let last=document.getElementById("s").innerHTML;setInterval(async()=>{try{const t=await (await fetch("__status",{cache:"no-store"})).text();if(t&&t!==last){last=t;document.getElementById("s").innerHTML=t;}}catch{}},1000);</script>`;
     return new Response(html, { headers: { "content-type": "text/html" } });
   }
 
@@ -1033,7 +1056,11 @@ export class IdeApp extends LitElement implements IdeApi {
     return { exitCode, output: output.replace(ANSI, "").slice(-20000) };
   }
 
-  async npm(script: "install" | "build"): Promise<number> {
+  npm(script: "install" | "build"): Promise<number> {
+    return this.#shown(`npm ${script === "install" ? "install" : "run build"}`, script === "install" ? "npm install" : "npm run build", () => this.#npm(script));
+  }
+
+  async #npm(script: "install" | "build"): Promise<number> {
     await this.bootLinux();
     const linux = this.#linux!;
     if (this.linuxState === "busy") throw new Error("another npm command is running");
@@ -1057,7 +1084,11 @@ export class IdeApp extends LitElement implements IdeApi {
     }
   }
 
-  async startDevServer() {
+  startDevServer(): Promise<void> {
+    return this.#shown("vite dev", "vite dev", () => this.#startDevServer());
+  }
+
+  async #startDevServer() {
     if (this.devState !== "off") return;
     await this.bootLinux();
     const linux = this.#linux!;
@@ -1098,7 +1129,7 @@ export class IdeApp extends LitElement implements IdeApi {
     // Python/Java with no server yet: what to do, or Run's progress (not a 404).
     if (this.runtime !== "node" && this.devState !== "on") {
       const rel = (p: string) => p.replace(/^\/preview\/?/, "").split("?")[0];
-      return { fetch: async (p) => (rel(p) === "" || rel(p) === "index.html" ? this.#statusPage() : new Response("", { status: 404 })) };
+      return { fetch: async (p) => (rel(p) === "__status" ? this.#statusPage(true) : rel(p) === "" || rel(p) === "index.html" ? this.#statusPage() : new Response("", { status: 404 })) };
     }
     return this.devState === "on" && this.#dev ? { fetch: (p) => this.#dev!.fetch(p) } : undefined;
   }
@@ -1129,7 +1160,34 @@ export class IdeApp extends LitElement implements IdeApi {
     return deepText(this.querySelector<HTMLIFrameElement>("#preview")?.contentDocument);
   }
 
+  /** Run's commands and their output also go to the terminal (bottom left), so the real commands are visible. */
+  #termEcho(text: string) {
+    this.#term?.write(text);
+  }
+
+  /** How many guest commands are sending their output to the terminal (they can nest: Run calls npm). */
+  #mirror = 0;
+
+  /**
+   * Run a guest command with its output also in the terminal, under a
+   * "▶ title  $ command" line: npm install after a new project, More ▾'s
+   * single steps, Test. Inside ▶ Run, Run prints the headers itself.
+   */
+  async #shown<T>(title: string, show: string | undefined, fn: () => Promise<T>): Promise<T> {
+    const top = !this.running && this.#mirror === 0;
+    if (top) this.#termEcho(`\r\n\x1b[1;36m▶ ${title}\x1b[0m${show ? `  \x1b[2m$ ${show}\x1b[0m` : ""}\r\n`);
+    this.#mirror++;
+    try {
+      return await fn();
+    } finally {
+      this.#mirror--;
+      // A fresh shell prompt under the output.
+      if (top) void this.#pty?.write("\n");
+    }
+  }
+
   log(text: string, newline = true) {
+    if (this.running || this.#mirror > 0) this.#termEcho((text + (newline ? "\n" : "")).replace(/\r?\n/g, "\r\n"));
     const el = this.querySelector<HTMLPreElement>("#log");
     if (!el) return;
     const atEnd = el.scrollTop + el.clientHeight >= el.scrollHeight - 4;

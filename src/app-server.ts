@@ -24,7 +24,8 @@ export class AppServer {
   /** Start the command and wait until its port answers HTTP (or it exits). */
   async start(timeoutMs = 15 * 60_000): Promise<void> {
     const { vm } = this.linux;
-    this.out(`$ ${this.spec.cmd}\n`);
+    // The readable command (spec.show); spec.cmd has the venv/JDK setup around it.
+    this.out(`$ ${this.spec.show ?? this.spec.cmd}\n`);
     const proc = await vm.spawn("/bin/sh", ["-lc", this.spec.cmd], { pty: false, cwd: "/work" });
     this.proc = proc;
     void proc.stdin.close();

@@ -98,7 +98,7 @@ export default defineConfig({ base: "./" });
   if (o.mcp) mainLines.push(lit ? `void connectTools(document.querySelector("${name}-app")${ts ? "!" : ""});` : `void connectTools(counter);`);
   files[`/src/main.${ext}`] = mainLines.join("\n") + "\n";
 
-  files["/src/style.css"] = `:root { font-family: system-ui, sans-serif; color-scheme: light dark; }
+  files["/src/style.css"] = `:root { font-family: system-ui, sans-serif; color-scheme: light dark; background: Canvas; color: CanvasText; }
 body { margin: 0; padding: 24px; }
 button { font: inherit; padding: 6px 14px; }
 `;
