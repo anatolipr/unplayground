@@ -256,3 +256,7 @@ header .run-btn { font-weight: 600; padding: 4px 14px; }
 .run-error code { display: block; white-space: pre-wrap; word-break: break-word; font-size: 12px; padding: 6px 8px; background: var(--bg); border-radius: 4px; }
 .run-error p { margin: 0; }
 .run-error .row { display: flex; gap: 8px; align-items: center; }
+
+/* --- build log: the command that is running --- */
+#log .log-cmd { display: inline-block; margin-top: 4px; padding: 1px 6px; border-radius: 3px; font-weight: 600;
+  color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }

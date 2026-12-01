@@ -908,7 +908,7 @@ export class IdeApp extends LitElement implements IdeApi {
       for (const s of steps) {
         if (abort.signal.aborted) throw new Error("stopped");
         mark(s.id, "run");
-        this.#termEcho(`\r\n\x1b[1;36m▶ ${s.label}\x1b[0m${s.show ? `  \x1b[2m$ ${s.show}\x1b[0m` : ""}\r\n`);
+        this.#logCommand(s.label, s.show);
         output = "";
         let r: { code: number; output: string };
         try {
@@ -926,19 +926,15 @@ export class IdeApp extends LitElement implements IdeApi {
           const why = explainFailure(r.output, r.code);
           this.runError = { step: s.label, ...why };
           this.log(`✗ ${s.label} failed (exit ${r.code}): ${why.line}`);
-          this.#termEcho(`\x1b[1;31m✗ ${s.label} failed (exit ${r.code}): ${why.line}\x1b[0m\r\n`);
           return { ok: false, step: s.id, error: why.line, hint: why.hint };
         }
         mark(s.id, "ok");
       }
       this.log(`✓ Run done in ${secs(t0)}`);
-      this.#termEcho(`\x1b[1;32m✓ Run done in ${secs(t0)}\x1b[0m\r\n`);
       return { ok: true };
     } finally {
       this.running = false;
       this.#runAbort = undefined;
-      // A fresh prompt under Run's output in the terminal.
-      void this.#pty?.write("\n");
       // The status page shows the result (done or failed) unless the app's server took over the preview.
       if (rt !== "node" && this.appState !== "on") void this.reloadPreview();
     }
@@ -1160,34 +1156,33 @@ export class IdeApp extends LitElement implements IdeApi {
     return deepText(this.querySelector<HTMLIFrameElement>("#preview")?.contentDocument);
   }
 
-  /** Run's commands and their output also go to the terminal (bottom left), so the real commands are visible. */
-  #termEcho(text: string) {
-    this.#term?.write(text);
+  /** A highlighted "▶ step  $ command" line in the build log (bottom right): what is running now. */
+  #logCommand(title: string, show?: string) {
+    const el = this.querySelector<HTMLPreElement>("#log");
+    if (!el) return;
+    const atEnd = el.scrollTop + el.clientHeight >= el.scrollHeight - 4;
+    const line = document.createElement("span");
+    line.className = "log-cmd";
+    line.textContent = `▶ ${title}${show ? `  $ ${show}` : ""}`;
+    el.append("\n", line, "\n");
+    if (atEnd) el.scrollTop = el.scrollHeight;
   }
 
-  /** How many guest commands are sending their output to the terminal (they can nest: Run calls npm). */
-  #mirror = 0;
+  /** Nesting depth of guest commands (Run calls npm, which shows no second header). */
+  #depth = 0;
 
-  /**
-   * Run a guest command with its output also in the terminal, under a
-   * "▶ title  $ command" line: npm install after a new project, More ▾'s
-   * single steps, Test. Inside ▶ Run, Run prints the headers itself.
-   */
+  /** Run a guest command under a "▶ title  $ command" line in the build log: More ▾'s single steps, Test, the npm install after a new project. */
   async #shown<T>(title: string, show: string | undefined, fn: () => Promise<T>): Promise<T> {
-    const top = !this.running && this.#mirror === 0;
-    if (top) this.#termEcho(`\r\n\x1b[1;36m▶ ${title}\x1b[0m${show ? `  \x1b[2m$ ${show}\x1b[0m` : ""}\r\n`);
-    this.#mirror++;
+    if (!this.running && this.#depth === 0) this.#logCommand(title, show);
+    this.#depth++;
     try {
       return await fn();
     } finally {
-      this.#mirror--;
-      // A fresh shell prompt under the output.
-      if (top) void this.#pty?.write("\n");
+      this.#depth--;
     }
   }
 
   log(text: string, newline = true) {
-    if (this.running || this.#mirror > 0) this.#termEcho((text + (newline ? "\n" : "")).replace(/\r?\n/g, "\r\n"));
     const el = this.querySelector<HTMLPreElement>("#log");
     if (!el) return;
     const atEnd = el.scrollTop + el.clientHeight >= el.scrollHeight - 4;
