@@ -141,11 +141,19 @@ function mainClass(p: ProjectView): string | undefined {
   return pkg ? `${pkg}.${cls}` : cls;
 }
 
-const isSpring = (p: ProjectView) => /spring-boot/.test(p.readText("/pom.xml") ?? "");
-const isMicronaut = (p: ProjectView) => /io\.micronaut/.test(p.readText("/pom.xml") ?? "");
+/** A Gradle build (and no pom.xml: with both, Maven wins). */
+const isGradle = (p: ProjectView) => !has(p, "/pom.xml") && (has(p, "/build.gradle") || has(p, "/build.gradle.kts"));
+/** The build file's text: pom.xml or build.gradle(.kts). */
+const buildText = (p: ProjectView) => p.readText("/pom.xml") ?? p.readText("/build.gradle") ?? p.readText("/build.gradle.kts") ?? "";
+const isSpring = (p: ProjectView) => /spring-boot|org\.springframework\.boot/.test(buildText(p));
+const isMicronaut = (p: ProjectView) => /io\.micronaut/.test(buildText(p));
 
-/** The JDK a project needs: Java 25 (Micronaut 4, new Spring) gets OpenJDK 25, the rest OpenJDK 21. */
+/**
+ * The JDK a project needs: Java 25 (Micronaut 4, new Spring) gets OpenJDK 25, the rest OpenJDK 21.
+ * Gradle projects always get 21: Alpine's Gradle (8.14) does not run on Java 25.
+ */
 export function jdkFor(p: ProjectView): "21" | "25" {
+  if (isGradle(p)) return "21";
   const pom = p.readText("/pom.xml") ?? "";
   const m = /<(java\.version|jdk\.version|maven\.compiler\.release|release)>\s*(\d+)\s*</.exec(pom);
   return m && Number(m[2]) > 21 ? "25" : "21";
@@ -161,16 +169,49 @@ const JVM = "-XX:TieredStopAtLevel=1 -XX:+UseSerialGC -Xshare:auto";
  */
 const withJdk = (p: ProjectView, cmd: string) => {
   const home = `/usr/lib/jvm/java-${jdkFor(p)}-openjdk`;
-  return `export JAVA_HOME=${home} PATH=${home}/bin:$PATH MAVEN_OPTS="${JVM}"; ${cmd}`;
+  return `export JAVA_HOME=${home} PATH=${home}/bin:$PATH MAVEN_OPTS="${JVM}" GRADLE_OPTS="${JVM}"; ${cmd}`;
 };
 const JAR = "$(ls target/*.jar | grep -v original | head -1)";
+
+/**
+ * Gradle, with its per-project cache (.gradle/) on the VM's disk: /work is
+ * an in-memory mount that syncs to the project, and that cache is
+ * thousands of small files.
+ */
+const gradle = (p: ProjectView) => `gradle --console=plain --project-cache-dir ${cacheDir(p.id)}/gradle`;
+/** Written after a successful Gradle build, for the "nothing changed" check. */
+const GRADLE_STAMP = "build/.unplayground-built";
+const gradleFresh = `[ -e ${GRADLE_STAMP} ] && [ -z "$(find src build.gradle build.gradle.kts settings.gradle settings.gradle.kts gradle.properties -newer ${GRADLE_STAMP} -type f 2>/dev/null | head -1)" ]`;
+
+/**
+ * What a Gradle project packages and how it starts: Spring Boot's runnable
+ * jar (bootJar), or the "application" plugin's start script (installDist,
+ * as Micronaut does without its own plugin). Plain libraries have none.
+ */
+function gradleTarget(p: ProjectView): { task: string; run: (jvm: string, args: string) => string; show: string } | undefined {
+  const b = buildText(p);
+  if (/org\.springframework\.boot/.test(b)) {
+    const jar = "$(ls build/libs/*.jar | grep -v -- '-plain\\.jar$' | head -1)";
+    return { task: "bootJar", run: (jvm, args) => `exec java ${jvm} -jar ${jar} ${args}`, show: "java -jar build/libs/*.jar" };
+  }
+  if (/['"](io\.micronaut\.)?application['"]|^\s*application\s*\{/m.test(b)) {
+    const name = /rootProject\.name\s*=\s*['"]([^'"]+)['"]/.exec(p.readText("/settings.gradle") ?? p.readText("/settings.gradle.kts") ?? "")?.[1] ?? "<name>";
+    const bin = "$(ls build/install/*/bin/* | grep -v '\\.bat$' | head -1)";
+    return { task: "installDist", run: (jvm, args) => `export JAVA_OPTS="${jvm}"; exec ${bin} ${args}`, show: `build/install/${name}/bin/${name}` };
+  }
+  return undefined;
+}
+
+/** Build with Gradle unless nothing changed since the last build. */
+const gradleBuild = (p: ProjectView, task: string) =>
+  `if ${gradleFresh}; then echo "build/ is up to date: skipping gradle ${task}"; else ${gradle(p)} ${task} && touch ${GRADLE_STAMP} || exit 1; fi`;
 
 const java: Runtime = {
   id: "java",
   label: "Java",
-  packages: (p) => (has(p, "/pom.xml") ? [`openjdk${jdkFor(p)}-jdk`, "maven"] : [`openjdk${jdkFor(p)}-jdk`]),
+  packages: (p) => [`openjdk${jdkFor(p)}-jdk`, ...(has(p, "/pom.xml") ? ["maven"] : isGradle(p) ? ["gradle"] : [])],
   community: true,
-  detect: (p) => has(p, "/pom.xml") || any(p, /\.java$/),
+  detect: (p) => has(p, "/pom.xml") || has(p, "/build.gradle") || has(p, "/build.gradle.kts") || any(p, /\.java$/),
   actions(p) {
     return javaActions(p).map((a) => ({ ...a, cmd: withJdk(p, a.cmd) }));
   },
@@ -181,6 +222,16 @@ const java: Runtime = {
 };
 
 function javaActions(p: ProjectView): Action[] {
+  if (isGradle(p)) {
+    const t = gradleTarget(p);
+    const task = t?.task ?? "assemble";
+    const out: Action[] = [
+      { id: "build", label: `gradle ${task}`, cmd: `${gradle(p)} ${task} && touch ${GRADLE_STAMP}`, tip: "Compile and package into build/" },
+      { id: "test", label: "gradle test", cmd: `${gradle(p)} test`, tip: "Run the tests" },
+    ];
+    if (t && !isSpring(p) && !isMicronaut(p)) out.push({ id: "run", label: "Run", cmd: `${gradleBuild(p, t.task)}; ${t.run(JVM, "")}`, tip: "Build and run" });
+    return out;
+  }
   if (has(p, "/pom.xml")) {
     const out: Action[] = [
       { id: "install", label: "mvn dependencies", cmd: "mvn -B dependency:resolve dependency:resolve-plugins", tip: "Download dependencies from Maven Central (kept in this browser)" },
@@ -199,7 +250,21 @@ function javaActions(p: ProjectView): Action[] {
 }
 
 function javaApp(p: ProjectView): AppSpec | undefined {
-  if (!has(p, "/pom.xml") || !(isSpring(p) || isMicronaut(p))) return undefined;
+  if (!(isSpring(p) || isMicronaut(p))) return undefined;
+  if (isGradle(p)) {
+    const t = gradleTarget(p);
+    if (!t) return undefined;
+    const props = isMicronaut(p) ? " -Dmicronaut.server.host=127.0.0.1 -Dmicronaut.server.port=8080" : "";
+    // Lazy beans: Spring starts noticeably faster on the emulated CPU (beans are made on first use).
+    const args = isSpring(p) ? "--server.address=127.0.0.1 --server.port=8080 --spring.main.lazy-initialization=true" : "";
+    return {
+      show: `${t.show}${isSpring(p) ? " --server.port=8080" : ""}`,
+      cmd: `${gradleBuild(p, t.task)}; ${t.run(JVM + props, args)}`,
+      port: 8080,
+      label: isSpring(p) ? "Spring Boot" : "Micronaut",
+    };
+  }
+  if (!has(p, "/pom.xml")) return undefined;
   // Package again only when a source is newer than the jar: Maven alone takes minutes in the VM.
   const fresh = `[ -n "$(ls target/*.jar 2>/dev/null)" ] && [ -z "$(find src pom.xml -newer ${JAR} -type f 2>/dev/null | head -1)" ]`;
   // Lazy beans: Spring starts noticeably faster on the emulated CPU (beans are made on first use).
@@ -281,6 +346,17 @@ export function runPlan(rt: RuntimeId, p: ProjectView): { steps: RunStep[]; app?
   }
   if (rt === "java") {
     const build = act("build");
+    if (isGradle(p)) {
+      const t = gradleTarget(p);
+      const task = t?.task ?? "assemble";
+      steps.push({
+        id: "build", label: "Build (Gradle)", show: `gradle ${task}`,
+        cmd: withJdk(p, gradleBuild(p, task)),
+        hint: "Gradle compiles and packages the app. The first build installs Gradle, starts its daemon and downloads dependencies from Maven Central (several minutes); later builds reuse them.",
+      });
+      if (app) return { steps, app };
+      return { steps, finalCmd: t && { id: "run", label: "Run", cmd: withJdk(p, t.run(JVM, "")), show: t.show } };
+    }
     if (has(p, "/pom.xml")) {
       const fresh = `[ -n "$(ls target/*.jar 2>/dev/null)" ] && [ -z "$(find src pom.xml -newer ${JAR} -type f 2>/dev/null | head -1)" ]`;
       steps.push({
@@ -303,7 +379,7 @@ export function runPlan(rt: RuntimeId, p: ProjectView): { steps: RunStep[]; app?
 export function explainFailure(output: string, exitCode: number): { line: string; hint: string } {
   const lines = output.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").split("\n").map((l) => l.trimEnd()).filter(Boolean);
   const find = (re: RegExp) => lines.find((l) => re.test(l));
-  const net = find(/fetch failed|Failed to fetch|Could not transfer artifact|Connection (refused|reset)|Temporary failure in name resolution|ECONNRESET|ETIMEDOUT|NewConnectionError|Read timed out/i);
+  const net = find(/fetch failed|Failed to fetch|Could not transfer artifact|Connection (refused|reset)|Temporary failure in name resolution|ECONNRESET|ETIMEDOUT|NewConnectionError|Read timed out|Could not (GET|HEAD) '/i);
   if (net) return { line: net, hint: "A download failed (network). Check your connection and press Run again: finished steps are kept." };
   const mvn = find(/^\[ERROR\] (?!-|To see|Re-run|For more|$)/);
   if (mvn) return { line: mvn, hint: "Maven reported an error. The full output is in the build log." };
@@ -313,6 +389,8 @@ export function explainFailure(output: string, exitCode: number): { line: string
   if (pip) return { line: pip, hint: "pip could not install the requirements. The full output is in the build log." };
   const javac = find(/\.java:\d+: error:/);
   if (javac) return { line: javac, hint: "The Java code does not compile. Fix the line above and press Run again." };
+  const wrong = lines.findIndex((l) => l === "* What went wrong:");
+  if (wrong >= 0 && lines[wrong + 1]) return { line: lines[wrong + 1], hint: "Gradle reported an error. The full output is in the build log." };
   if (exitCode === 127) return { line: find(/not found/) ?? "command not found", hint: "A command is missing in Linux. Press Run again; if it repeats, open the log." };
   if (exitCode === 137) return { line: "killed (out of memory or stopped)", hint: "The process was killed. Close other projects or tabs and press Run again." };
   return { line: lines.at(-1) ?? `exit code ${exitCode}`, hint: "See the build log for the full output." };

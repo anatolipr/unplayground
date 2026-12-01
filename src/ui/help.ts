@@ -52,8 +52,8 @@ const TOPICS: { id: string; title: string; body: TemplateResult }[] = [
           for the project, kept in this browser. <strong>Run</strong>, <strong>Test</strong> (unittest, pytest or Django's), and
           <strong>Start Django</strong> for a project with <code>manage.py</code> (port 8000).</li>
         <li><strong>Java</strong>: OpenJDK 21 from Alpine. Plain <code>.java</code> files build with javac; a <code>pom.xml</code> uses
-          Maven. <strong>Start Spring Boot</strong> packages the app and runs the jar on port 8080. The first time installs the JDK and
-          Maven and downloads from Maven Central (several minutes); later runs reuse them. Each JVM start takes 15–20 s.</li>
+          Maven, a <code>build.gradle</code> Gradle. <strong>Run</strong> builds a Spring Boot or Micronaut app and starts it on port 8080. The first time installs the JDK and
+          Maven or Gradle and downloads from Maven Central (several minutes); later runs reuse them. Each JVM start takes 15–20 s.</li>
       </ul>
       <p><strong>The preview shows the app's server</strong> while it runs. The app sees its pages at <code>/</code>, the preview at
         <code>/preview/</code>, so links and <code>fetch()</code> calls in the app should be relative (<code>api/items</code>).</p>

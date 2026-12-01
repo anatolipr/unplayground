@@ -1620,7 +1620,7 @@ export class IdeApp extends LitElement implements IdeApi {
                 <label class="check"><input type="checkbox" name="mcp" /> register MCP tools with js-bridge-mcp</label>`
             : html`<p class="dim">${this.wizardRuntime === "python"
                 ? "Python 3 and pip come from Alpine; packages go into a venv per project, kept in this browser."
-                : "OpenJDK 21 (and Maven for Spring Boot) come from Alpine the first time (a few minutes), then stay in this browser."}</p>`}
+                : "OpenJDK 21 (and Gradle for Spring Boot and Micronaut) come from Alpine the first time (a few minutes), then stay in this browser."}</p>`}
           <button type="submit">Create</button>
         </form>
         ${this.#renderGenerate()}

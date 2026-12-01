@@ -19,7 +19,8 @@ export const TEMPLATES: { id: TemplateId; label: string; runtime: RuntimeId }[] 
   { id: "python-basic", label: "Python script + unittest", runtime: "python" },
   { id: "python-django", label: "Django REST app", runtime: "python" },
   { id: "java-basic", label: "Java (javac, no build tool)", runtime: "java" },
-  { id: "java-spring", label: "Spring Boot REST app (Maven)", runtime: "java" },
+  { id: "java-spring", label: "Spring Boot REST app (Gradle)", runtime: "java" },
+  { id: "java-micronaut", label: "Micronaut REST app (Gradle)", runtime: "java" },
 ];
 
 const VERSIONS = { lit: "^3.3.3", vite: "^8.4.0", typescript: "~5.9.3" };

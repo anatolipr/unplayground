@@ -3,7 +3,7 @@
 // relative URLs, so it works inside the IDE's preview (/preview/…).
 import type { FileData } from "./project-fs";
 
-export type MoreTemplateId = "python-basic" | "python-django" | "java-basic" | "java-spring";
+export type MoreTemplateId = "python-basic" | "python-django" | "java-basic" | "java-spring" | "java-micronaut";
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "app";
 
@@ -229,47 +229,96 @@ Plain Java for unplayground: no build tool.
   };
 }
 
+// Spring Boot and Micronaut: the same REST app on each, built with Gradle.
+//
+// Gradle comes from Alpine (8.14, run on OpenJDK 21). The VM reaches Maven
+// Central but not the Gradle plugin portal, so the builds use only plugins
+// published to Maven Central: Spring Boot's own, and for Micronaut the plain
+// "application" plugin with Micronaut's annotation processors (its Gradle
+// plugin is on the portal only). Groovy DSL: Kotlin DSL scripts take minutes
+// to compile on the emulated CPU.
+
+const SPRING_BOOT = "3.5.16";
+const DEPENDENCY_MANAGEMENT = "1.1.7";
+const MICRONAUT = "4.10.25";
+
+/** The controller test both templates share: plain JUnit, no framework context, so it runs quickly in the VM. */
+const itemTest = (pkg: string, cls: string) => `package ${pkg};
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import java.util.Map;
+import org.junit.jupiter.api.Test;
+
+// A plain unit test (no application context), so it runs quickly in the VM.
+class ${cls}Test {
+    @Test
+    void addsAnItem() {
+        ${cls} c = new ${cls}();
+        ${cls}.Item item = c.add(Map.of("name", "Test"));
+        assertEquals("Test", item.name());
+        assertEquals(3, c.list().size());
+    }
+}
+`;
+
+const gradleReadme = (name: string, stack: string, run: string, extra: string) => `# ${name}
+
+A minimal ${stack} REST app for unplayground, built with Gradle. Make one project from each Java template (Spring Boot, Micronaut) to compare them: same API, same page, same test.
+
+- **Run**: \`${run}\` on port 8080. The preview shows it. The first run installs the JDK and Gradle and downloads dependencies from Maven Central (several minutes); later runs reuse them.
+- **gradle test** runs the unit tests.
+- The page at \`/\` (src/main/resources/${stack === "Spring Boot" ? "static" : "public"}/index.html) calls \`api/items\` with relative URLs, because the preview lives under \`/preview/\`.
+${extra}`;
+
 function javaSpring(name: string): Record<string, FileData> {
   const artifact = slug(name);
   return {
-    "/pom.xml": `<?xml version="1.0" encoding="UTF-8"?>
-<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
-  <modelVersion>4.0.0</modelVersion>
-  <parent>
-    <groupId>org.springframework.boot</groupId>
-    <artifactId>spring-boot-starter-parent</artifactId>
-    <version>3.4.1</version>
-    <relativePath/>
-  </parent>
-  <groupId>com.example</groupId>
-  <artifactId>${artifact}</artifactId>
-  <version>0.0.1-SNAPSHOT</version>
-  <name>${name}</name>
-  <properties>
-    <java.version>21</java.version>
-  </properties>
-  <dependencies>
-    <dependency>
-      <groupId>org.springframework.boot</groupId>
-      <artifactId>spring-boot-starter-web</artifactId>
-    </dependency>
-    <dependency>
-      <groupId>org.springframework.boot</groupId>
-      <artifactId>spring-boot-starter-test</artifactId>
-      <scope>test</scope>
-    </dependency>
-  </dependencies>
-  <build>
-    <finalName>app</finalName>
-    <plugins>
-      <plugin>
-        <groupId>org.springframework.boot</groupId>
-        <artifactId>spring-boot-maven-plugin</artifactId>
-      </plugin>
-    </plugins>
-  </build>
-</project>
+    "/settings.gradle": `// Plugins come from Maven Central: the VM cannot reach the Gradle plugin portal.
+pluginManagement {
+    repositories {
+        mavenCentral()
+    }
+}
+
+rootProject.name = '${artifact}'
+`,
+    "/build.gradle": `plugins {
+    id 'java'
+    id 'org.springframework.boot' version '${SPRING_BOOT}'
+    id 'io.spring.dependency-management' version '${DEPENDENCY_MANAGEMENT}'
+}
+
+group = 'com.example'
+version = '0.0.1-SNAPSHOT'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-web'
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+// One runnable jar: build/libs/app.jar (no "-plain" jar next to it).
+bootJar {
+    archiveFileName = 'app.jar'
+}
+jar {
+    enabled = false
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+}
 `,
     "/src/main/java/com/example/demo/DemoApplication.java": `package com.example.demo;
 
@@ -326,32 +375,135 @@ public class ItemController {
 spring.main.banner-mode=off
 spring.jmx.enabled=false
 `,
-    "/src/test/java/com/example/demo/ItemControllerTest.java": `package com.example.demo;
+    "/src/test/java/com/example/demo/ItemControllerTest.java": itemTest("com.example.demo", "ItemController"),
+    "/README.md": gradleReadme(name, "Spring Boot", "gradle bootJar, then java -jar build/libs/app.jar", `
+Spring Boot finds its beans at run time (classpath scanning, reflection). The IDE starts it with lazy initialization, which makes start-up in the VM noticeably faster.
+`),
+  };
+}
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
+function javaMicronaut(name: string): Record<string, FileData> {
+  const artifact = slug(name);
+  return {
+    "/settings.gradle": `rootProject.name = '${artifact}'
+`,
+    "/build.gradle": `// Micronaut without its Gradle plugin (that plugin is on the Gradle plugin
+// portal, which the VM cannot reach): the platform BOM, the annotation
+// processors that write the beans at compile time, and the "application" plugin.
+plugins {
+    id 'java'
+    id 'application'
+}
 
-import java.util.Map;
-import org.junit.jupiter.api.Test;
+group = 'com.example'
+version = '0.1'
 
-// A plain unit test (no Spring context), so it runs quickly in the VM.
-class ItemControllerTest {
-    @Test
-    void addsAnItem() {
-        ItemController c = new ItemController();
-        ItemController.Item item = c.add(Map.of("name", "Test"));
-        assertEquals("Test", item.name());
-        assertEquals(3, c.list().size());
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+def micronautVersion = '${MICRONAUT}'
+
+dependencies {
+    annotationProcessor platform("io.micronaut.platform:micronaut-platform:$micronautVersion")
+    annotationProcessor 'io.micronaut:micronaut-inject-java'
+    annotationProcessor 'io.micronaut.serde:micronaut-serde-processor'
+
+    implementation platform("io.micronaut.platform:micronaut-platform:$micronautVersion")
+    implementation 'io.micronaut:micronaut-http-server-netty'
+    implementation 'io.micronaut.serde:micronaut-serde-jackson'
+    runtimeOnly 'ch.qos.logback:logback-classic'
+
+    testImplementation platform("io.micronaut.platform:micronaut-platform:$micronautVersion")
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+application {
+    mainClass = 'com.example.Application'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.compilerArgs += ['-parameters']
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+}
+`,
+    "/src/main/java/com/example/Application.java": `package com.example;
+
+import io.micronaut.runtime.Micronaut;
+
+public class Application {
+    public static void main(String[] args) {
+        Micronaut.run(Application.class, args);
     }
 }
 `,
-    "/README.md": `# ${name}
+    "/src/main/java/com/example/ItemController.java": `package com.example;
 
-A minimal Spring Boot REST app for unplayground.
+import io.micronaut.http.HttpStatus;
+import io.micronaut.http.annotation.Body;
+import io.micronaut.http.annotation.Controller;
+import io.micronaut.http.annotation.Get;
+import io.micronaut.http.annotation.Post;
+import io.micronaut.http.annotation.Status;
+import io.micronaut.http.exceptions.HttpStatusException;
+import io.micronaut.serde.annotation.Serdeable;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicLong;
 
-- **Start Spring Boot**: \`mvn package\`, then \`java -jar target/app.jar\` on port 8080. The preview shows it. The first run installs the JDK and Maven and downloads dependencies from Maven Central (several minutes); later runs reuse them.
-- **mvn test** runs the unit tests.
-- The page at \`/\` (src/main/resources/static/index.html) calls \`api/items\` with relative URLs, because the preview lives under \`/preview/\`.
+@Controller("/api/items")
+public class ItemController {
+    @Serdeable
+    public record Item(long id, String name) {}
+
+    // In memory: the list starts again when the server restarts.
+    private final AtomicLong ids = new AtomicLong(2);
+    private final List<Item> items = new CopyOnWriteArrayList<>(List.of(new Item(1, "Write a controller"), new Item(2, "Call it from the page")));
+
+    @Get
+    public List<Item> list() {
+        return items;
+    }
+
+    @Post
+    @Status(HttpStatus.CREATED)
+    public Item add(@Body Map<String, String> body) {
+        String name = body.getOrDefault("name", "").trim();
+        if (name.isEmpty()) throw new HttpStatusException(HttpStatus.BAD_REQUEST, "name is required");
+        Item item = new Item(ids.incrementAndGet(), name);
+        items.add(item);
+        return item;
+    }
+}
 `,
+    "/src/main/resources/public/index.html": restPage(name, "Micronaut"),
+    "/src/main/resources/application.properties": `micronaut.application.name=${artifact}
+micronaut.router.static-resources.default.enabled=true
+micronaut.router.static-resources.default.mapping=/**
+micronaut.router.static-resources.default.paths=classpath:public
+`,
+    "/src/main/resources/logback.xml": `<configuration>
+  <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+    <encoder><pattern>%d{HH:mm:ss.SSS} %-5level %logger{36} - %msg%n</pattern></encoder>
+  </appender>
+  <root level="info"><appender-ref ref="STDOUT" /></root>
+</configuration>
+`,
+    "/src/test/java/com/example/ItemControllerTest.java": itemTest("com.example", "ItemController"),
+    "/README.md": gradleReadme(name, "Micronaut", "gradle installDist, then build/install/" + artifact + "/bin/" + artifact, `
+Micronaut writes its beans and JSON (de)serializers at compile time (annotation processors), so the app starts without classpath scanning or reflection.
+`),
   };
 }
 
@@ -361,5 +513,6 @@ export function generateMore(id: MoreTemplateId, name: string): Record<string, F
     case "python-django": return pythonDjango(name);
     case "java-basic": return javaBasic(name);
     case "java-spring": return javaSpring(name);
+    case "java-micronaut": return javaMicronaut(name);
   }
 }

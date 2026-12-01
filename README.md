@@ -93,13 +93,14 @@ The same Linux VM runs Python and Java. Node keeps everything above; the other l
 | Language | Packages (apk, first use) | Actions | App server in the preview |
 |---|---|---|---|
 | Python | `python3 py3-pip` (a few seconds) | **pip install** (`requirements.txt` or `pyproject.toml`, into a venv per project), **Run** (`main.py`/`app.py`), **Test** (unittest, pytest, or `manage.py test`) | **Start Django** (`manage.py runserver`, port 8000) |
-| Java | `openjdk21-jdk`, plus `maven` with a `pom.xml` (about 2.5 min) | **javac** / **Run** for plain `.java` files; **mvn dependencies**, **mvn package**, **mvn test** with a `pom.xml` | **Start Spring Boot** (`mvn package`, then `java -jar`, port 8080) |
+| Java | `openjdk21-jdk`, plus `maven` with a `pom.xml` or `gradle` with a `build.gradle` (about 2.5 min) | **javac** / **Run** for plain `.java` files; **mvn dependencies**, **mvn package**, **mvn test** with a `pom.xml`; **gradle bootJar** / **gradle installDist**, **gradle test** with a `build.gradle` | **Spring Boot** or **Micronaut** (build, then `java -jar` or the `installDist` start script, port 8080) |
 
-New-project templates: Python script + unittest, Django REST app, Java (javac), Spring Boot REST app (Maven). The REST templates serve a page at `/` that lists and adds items through `api/items`.
+New-project templates: Python script + unittest, Django REST app, Java (javac), Spring Boot REST app (Gradle), Micronaut REST app (Gradle). The REST templates serve a page at `/` that lists and adds items through `api/items`; the Spring Boot and Micronaut ones are the same app on each framework (same API, page and test), to compare them.
 
 - **Packages without a proxy.** pip and Maven reach plain-HTTP hosts that the page answers, like npm: PyPI's files come straight from `files.pythonhosted.org` (it sends CORS headers); PyPI's index and Maven Central go through this site's `/pypi/` and `/maven/` (`src/package-proxy.ts`; the dev server and `functions/` both serve them).
 - **The preview** forwards `/preview/<path>` to the app's `127.0.0.1:PORT/<path>` (`src/app-server.ts`), with request bodies, so the app's links and `fetch()` calls should be relative (`api/items`).
-- **Kept in this browser:** the JDK, Maven's `~/.m2`, and each project's Python venv live on the VM's disk.
+- **Gradle in the VM:** Alpine's Gradle 8.14 on OpenJDK 21 (no wrapper), Groovy DSL in the templates (Kotlin DSL scripts take minutes to compile on the emulated CPU). An init script (`~/.gradle/init.d/unplayground.gradle`, `GRADLE_INIT` in `src/guest-scripts.ts`) points every Maven Central and plugin-portal repository at plain-HTTP Maven Central, so plugins must be published there: Spring Boot's are, Micronaut's Gradle plugin is not, so the Micronaut template uses the `application` plugin with Micronaut's BOM and annotation processors. The project's `.gradle/` cache lives on the VM's disk (`--project-cache-dir`), not in `/work`.
+- **Kept in this browser:** the JDK, Maven's `~/.m2`, Gradle's `~/.gradle`, and each project's Python venv live on the VM's disk.
 - **Speed:** the guest CPU is emulated. Short scripts and tests feel quick; each JVM start costs 15-20 s, and CPU-heavy code runs about 7x (Java, JIT) to 27x (Python) slower than native.
 - **Other commands or ports:** `/unplayground.json`, for example `{ "actions": { "test": "python -m pytest -q" }, "app": { "cmd": "python app.py", "port": 5000 } }`. `"runtime"` there overrides detection.
 
@@ -111,7 +112,7 @@ The project dialog's **Generate** section makes a project with the ecosystems' o
 - **Spring Initializr**: Spring Boot version, Java version (17, 21 or 25: the JDKs Alpine has) and dependencies from start.spring.io's metadata; a Maven project. start.spring.io sends no CORS headers, so it goes through this site's `/initializr/`.
 - **Micronaut Launch**: application type, language (Java, Kotlin, Groovy) and features from launch.micronaut.io (it sends CORS headers); a Maven project on OpenJDK 25.
 
-Java projects use the VM's `mvn`, not the Maven wrapper; Gradle builds are not offered (the Gradle wrapper and plugin portal are hosts the VM cannot reach without a proxy). The runtime picks OpenJDK 21 or 25 from the pom's Java version.
+Generated Java projects use the VM's `mvn`, not the Maven wrapper; the generators do not offer Gradle (Micronaut Launch's Gradle builds need the plugin portal, which the VM cannot reach). The runtime picks OpenJDK 21 or 25 from the pom's Java version; Gradle projects always get 21.
 
 MCP tools for any language: `list_actions`, `run_action` (by id), `start_app`, `stop_app`, `set_runtime`, and `generator_options` / `generate_project` for the generators. The Node-specific tools (`bundle`, `diagnostics`, `npm`, `start_dev_server`) are unchanged.
 

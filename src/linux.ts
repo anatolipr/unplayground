@@ -1,7 +1,7 @@
 // The real Linux path: unkernel (Alpine, aarch64 user space) with the
 // project mounted at /work as a MemoryFs, kept in sync with the ProjectFs.
 import { checkSupport, createKernel, MemoryFs, type KernelHandle, type MemoryFsChange, type Pty } from "unkernel/web";
-import { ENABLE_COMMUNITY, INSTALL_MAVEN_SETTINGS, INSTALL_NODE_WRAPPER, languageRoutes, MAVEN_SETTINGS, NODE_WRAPPER, packageRoutes, PIP_CONFIG, USE_HTTP_SOURCES } from "./guest-scripts";
+import { ENABLE_COMMUNITY, GRADLE_INIT, INSTALL_GRADLE_SETTINGS, INSTALL_MAVEN_SETTINGS, INSTALL_NODE_WRAPPER, languageRoutes, MAVEN_SETTINGS, NODE_WRAPPER, packageRoutes, PIP_CONFIG, USE_HTTP_SOURCES } from "./guest-scripts";
 import type { ProjectFs } from "./project-fs";
 
 
@@ -84,8 +84,9 @@ export class Linux {
     await this.vm.exec("true");
     this.bootMs = performance.now() - t0;
     await this.vm.exec("sh", ["-c", `${INSTALL_NODE_WRAPPER} && ${USE_HTTP_SOURCES}`], { user: "root", input: NODE_WRAPPER });
-    // pip and Maven use plain-HTTP package hosts that the page answers (languageRoutes).
+    // pip, Maven and Gradle use plain-HTTP package hosts that the page answers (languageRoutes).
     await this.vm.exec("sh", ["-c", `${PIP_CONFIG} && ${INSTALL_MAVEN_SETTINGS} && mkdir -p /home/user/.cache/pip && chown user:user /home/user/.cache /home/user/.cache/pip`], { user: "root", input: MAVEN_SETTINGS });
+    await this.vm.exec("sh", ["-c", INSTALL_GRADLE_SETTINGS], { user: "root", input: GRADLE_INIT });
     await this.vm.exec("sh", ["-c", `mkdir -p ${nm} && chown -R user:user ${nm.replace(/\/node_modules$/, "")} && mount --bind ${nm} /work/node_modules`], { user: "root" });
 
     this.#unsub.push(this.mem.onChange((c) => this.#fromGuest(c)));
